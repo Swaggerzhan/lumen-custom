@@ -46,6 +46,22 @@ pub struct FileDiff {
     pub is_binary: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffComparison {
+    pub base: String,
+    pub target: String,
+}
+
+pub(super) fn compact_commit_id(commit_id: &str) -> String {
+    if matches!(commit_id.len(), 40 | 64)
+        && commit_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        commit_id[..7].to_string()
+    } else {
+        commit_id.to_string()
+    }
+}
+
 /// Detect if content is binary by checking for null bytes in the first 8KB
 pub fn is_binary_content(content: &str) -> bool {
     content.bytes().take(8192).any(|b| b == 0)

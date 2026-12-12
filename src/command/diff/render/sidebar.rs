@@ -143,16 +143,15 @@ pub fn render_sidebar(
         })
         .collect();
 
-    let title_style = if is_focused {
+    let border_style = if is_focused {
         Style::default().fg(t.ui.border_focused)
     } else {
         Style::default().fg(t.ui.border_unfocused)
     };
-    let border_style = Style::default().fg(t.ui.border_unfocused);
     let muted_style = Style::default().fg(t.ui.text_muted);
 
     let title = Line::from(vec![
-        Span::styled(" [1] Files ", title_style),
+        Span::styled(" [1] Files ", border_style),
         Span::styled(format!("· {} ", total_files), muted_style),
         Span::styled(
             format!("+{}", total_added),

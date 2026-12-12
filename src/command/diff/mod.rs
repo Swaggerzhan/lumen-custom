@@ -6,6 +6,7 @@ mod diff_algo;
 pub mod git;
 mod global_search;
 pub mod highlight;
+mod opencode;
 mod render;
 mod search;
 mod state;
@@ -24,6 +25,8 @@ use spinoff::{spinners, Color, Spinner};
 
 use crate::commit_reference::CommitReference;
 use crate::vcs::VcsBackend;
+
+use self::types::{compact_commit_id, DiffComparison};
 
 pub struct DiffOptions {
     pub reference: Option<CommitReference>,
@@ -46,8 +49,27 @@ pub struct PrInfo {
     pub repo_name: String,
     pub base_ref: String,
     pub head_ref: String,
+    pub base_ref_oid: String,
+    pub head_ref_oid: String,
     pub base_repo_owner: String,
     pub head_repo_owner: Option<String>, // None if head repo was deleted (fork deleted)
+    pub head_repo_name: Option<String>,
+}
+
+impl PrInfo {
+    pub fn comparison(&self) -> DiffComparison {
+        DiffComparison {
+            base: compact_commit_id(&self.base_ref_oid),
+            target: compact_commit_id(&self.head_ref_oid),
+        }
+    }
+
+    pub(super) fn refresh(&self) -> Result<Self, String> {
+        fetch_pr_info(
+            &self.number.to_string(),
+            Some(&format!("{}/{}", self.repo_owner, self.repo_name)),
+        )
+    }
 }
 
 fn parse_pr_input(input: &str) -> Option<(Option<String>, Option<String>, u64)> {
@@ -129,9 +151,8 @@ fn fetch_pr_info(pr_input: &str, repo_override: Option<&str>) -> Result<PrInfo, 
         )
     };
 
-    // Use GraphQL to get the PR node ID, branch refs, and repo owners
     let query = format!(
-        r#"query {{ repository(owner: "{}", name: "{}") {{ pullRequest(number: {}) {{ id url baseRefName headRefName baseRepository {{ owner {{ login }} }} headRepository {{ owner {{ login }} }} }} }} }}"#,
+        r#"query {{ repository(owner: "{}", name: "{}") {{ pullRequest(number: {}) {{ id url baseRefName headRefName baseRefOid headRefOid baseRepository {{ owner {{ login }} }} headRepository {{ headRepositoryName: name owner {{ login }} }} }} }} }}"#,
         repo_owner, repo_name, number
     );
 
@@ -154,11 +175,18 @@ fn fetch_pr_info(pr_input: &str, repo_override: Option<&str>) -> Result<PrInfo, 
         extract_json_string(&json_str, "baseRefName").unwrap_or_else(|| "base".to_string());
     let head_ref =
         extract_json_string(&json_str, "headRefName").unwrap_or_else(|| "head".to_string());
+    let base_ref_oid = extract_json_string(&json_str, "baseRefOid")
+        .filter(|oid| !oid.is_empty())
+        .ok_or_else(|| "Could not parse PR base revision from GraphQL response".to_string())?;
+    let head_ref_oid = extract_json_string(&json_str, "headRefOid")
+        .filter(|oid| !oid.is_empty())
+        .ok_or_else(|| "Could not parse PR head revision from GraphQL response".to_string())?;
 
     // Extract repo owners from nested structure
     let base_repo_owner =
         extract_nested_login(&json_str, "baseRepository").unwrap_or_else(|| repo_owner.clone());
     let head_repo_owner = extract_nested_login(&json_str, "headRepository");
+    let head_repo_name = extract_json_string(&json_str, "headRepositoryName");
 
     Ok(PrInfo {
         number,
@@ -167,8 +195,11 @@ fn fetch_pr_info(pr_input: &str, repo_override: Option<&str>) -> Result<PrInfo, 
         repo_name,
         base_ref,
         head_ref,
+        base_ref_oid,
+        head_ref_oid,
         base_repo_owner,
         head_repo_owner,
+        head_repo_name,
     })
 }
 
@@ -451,4 +482,34 @@ pub fn run_diff_ui(mut options: DiffOptions, backend: &dyn VcsBackend) -> io::Re
     }
 
     app::run_app(options, None, backend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pr_comparison_uses_remote_revision_ids() {
+        let pr = PrInfo {
+            number: 123,
+            node_id: "PR_node".to_string(),
+            repo_owner: "upstream".to_string(),
+            repo_name: "repo".to_string(),
+            base_ref: "main".to_string(),
+            head_ref: "feature/remote-only".to_string(),
+            base_ref_oid: format!("1511c0a{}", "0".repeat(33)),
+            head_ref_oid: format!("1234567{}", "0".repeat(33)),
+            base_repo_owner: "upstream".to_string(),
+            head_repo_owner: Some("contributor".to_string()),
+            head_repo_name: Some("renamed-fork".to_string()),
+        };
+
+        assert_eq!(
+            pr.comparison(),
+            DiffComparison {
+                base: "1511c0a".to_string(),
+                target: "1234567".to_string(),
+            }
+        );
+    }
 }

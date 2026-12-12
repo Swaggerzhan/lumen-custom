@@ -1,3 +1,5 @@
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
@@ -5,6 +7,7 @@ use ratatui::{
 };
 
 use crate::command::diff::global_search::{GlobalSearchState, LineChange};
+use crate::command::diff::opencode::Session;
 use crate::command::diff::render::diff_view::expand_tabs_in_spans;
 use crate::command::diff::search::MatchPanel;
 use crate::command::diff::state::Annotation;
@@ -37,14 +40,19 @@ pub enum FileStatus {
     Deleted,
 }
 
+pub enum OpenCodeUpdate {
+    Sessions(Vec<Session>),
+    Queued,
+}
+
 pub enum ModalContent {
-    #[allow(dead_code)]
     Info { title: String, message: String },
-    Confirm { title: String, message: String },
-    #[allow(dead_code)]
-    Select {
-        title: String,
-        items: Vec<String>,
+    OpenCodePending {
+        message: &'static str,
+        response: Receiver<Result<OpenCodeUpdate, String>>,
+    },
+    OpenCodeSessions {
+        sessions: Vec<Session>,
         selected: usize,
     },
     KeyBindings {
@@ -83,9 +91,7 @@ pub struct Modal {
 #[derive(Clone)]
 pub enum ModalResult {
     Dismissed,
-    Confirmed,
-    #[allow(dead_code)]
-    Selected(usize, String),
+    SendToSession(String),
     FileSelected(usize),
     /// User picked a result in the global search; jump to that file + line
     /// and pin the line to the top of the content area.
@@ -102,7 +108,6 @@ pub enum ModalResult {
 }
 
 impl Modal {
-    #[allow(dead_code)]
     pub fn info(title: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             content: ModalContent::Info {
@@ -112,21 +117,34 @@ impl Modal {
         }
     }
 
-    pub fn confirm(title: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn opencode_request(
+        message: &'static str,
+        request: impl FnOnce() -> Result<OpenCodeUpdate, String> + Send + 'static,
+    ) -> Self {
+        let (tx, response) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(request());
+        });
         Self {
-            content: ModalContent::Confirm {
-                title: title.into(),
-                message: message.into(),
-            },
+            content: ModalContent::OpenCodePending { message, response },
         }
     }
 
-    #[allow(dead_code)]
-    pub fn select(title: impl Into<String>, items: Vec<String>) -> Self {
+    pub fn opencode_result(&self) -> Option<Result<OpenCodeUpdate, String>> {
+        let ModalContent::OpenCodePending { response, .. } = &self.content else {
+            return None;
+        };
+        match response.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("OpenCode request stopped.".into())),
+        }
+    }
+
+    pub fn opencode_sessions(sessions: Vec<Session>) -> Self {
         Self {
-            content: ModalContent::Select {
-                title: title.into(),
-                items,
+            content: ModalContent::OpenCodeSessions {
+                sessions,
                 selected: 0,
             },
         }
@@ -204,17 +222,12 @@ impl Modal {
                 let height = (lines + 4).min(area.height * 80 / 100).max(5);
                 (width, height)
             }
-            ModalContent::Confirm { message, .. } => {
+            ModalContent::OpenCodePending { .. } => (80.min(area.width.saturating_sub(4)), 5),
+            ModalContent::OpenCodeSessions { sessions, .. } => {
                 let width = 80.min(area.width.saturating_sub(4));
-                let lines = message.lines().count() as u16;
-                // +1 for the hint line ("Enter to confirm, Esc to cancel")
-                let height = (lines + 5).min(area.height * 80 / 100).max(6);
-                (width, height)
-            }
-            ModalContent::Select { items, .. } => {
-                let width = 80.min(area.width.saturating_sub(4));
-                let items_count = items.len() as u16;
-                let height = (items_count + 4).min(area.height * 80 / 100).max(5);
+                let height = (sessions.len() + 2)
+                    .min(usize::from(area.height) * 4 / 5)
+                    .max(3) as u16;
                 (width, height)
             }
             ModalContent::KeyBindings { sections, .. } => {
@@ -258,15 +271,11 @@ impl Modal {
             ModalContent::Info { title, message } => {
                 self.render_info(frame, modal_area, title, message);
             }
-            ModalContent::Confirm { title, message } => {
-                self.render_confirm(frame, modal_area, title, message);
+            ModalContent::OpenCodePending { message, .. } => {
+                self.render_info(frame, modal_area, "OpenCode", message);
             }
-            ModalContent::Select {
-                title,
-                items,
-                selected,
-            } => {
-                self.render_select(frame, modal_area, title, items, *selected);
+            ModalContent::OpenCodeSessions { sessions, selected } => {
+                self.render_sessions(frame, modal_area, sessions, *selected);
             }
             ModalContent::KeyBindings { title, sections, scroll, content_height } => {
                 self.render_keybindings(frame, modal_area, title, sections, *scroll, *content_height);
@@ -445,45 +454,17 @@ impl Modal {
         frame.render_widget(para, inner);
     }
 
-    fn render_confirm(&self, frame: &mut Frame, area: Rect, title: &str, message: &str) {
-        let t = theme::get();
-        let block = Block::default()
-            .title(format!(" {} ", title))
-            .title_style(Style::default().fg(t.ui.border_focused).bold())
-            .borders(Borders::ALL)
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::default().fg(t.ui.border_unfocused));
-
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        let mut lines: Vec<Line> = message
-            .lines()
-            .map(|line| Line::from(Span::styled(line, Style::default().fg(t.ui.text_primary))))
-            .collect();
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("enter", Style::default().fg(t.ui.border_focused).bold()),
-            Span::styled(" confirm  ", Style::default().fg(t.ui.text_muted)),
-            Span::styled("esc", Style::default().fg(t.ui.border_focused).bold()),
-            Span::styled(" cancel", Style::default().fg(t.ui.text_muted)),
-        ]));
-
-        let para = Paragraph::new(lines);
-        frame.render_widget(para, inner);
-    }
-
-    fn render_select(
+    fn render_sessions(
         &self,
         frame: &mut Frame,
         area: Rect,
-        title: &str,
-        items: &[String],
+        sessions: &[Session],
         selected: usize,
     ) {
         let t = theme::get();
         let block = Block::default()
-            .title(format!(" {} ", title))
+            .title(" Send all annotations to OpenCode ")
+            .title_bottom(" ↑/↓ select · Enter send · Esc cancel ")
             .title_style(Style::default().fg(t.ui.border_focused).bold())
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
@@ -492,18 +473,24 @@ impl Modal {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let list_items: Vec<ListItem> = items
+        let visible = usize::from(inner.height);
+        let offset = (selected + 1).saturating_sub(visible);
+        let list_items = sessions
             .iter()
             .enumerate()
-            .map(|(i, item)| {
+            .skip(offset)
+            .take(visible)
+            .map(|(i, session)| {
                 let style = if i == selected {
                     Style::default().fg(t.ui.selection_fg).bg(t.ui.selection_bg)
                 } else {
                     Style::default().fg(t.ui.text_primary)
                 };
-                ListItem::new(format!("  {} ", item)).style(style)
-            })
-            .collect();
+                let title = session.title.as_deref().unwrap_or("Untitled");
+                let id = &session.id;
+                let suffix = id.get(id.len().saturating_sub(8)..).unwrap_or(id);
+                ListItem::new(format!("  [{suffix}] {title}")).style(style)
+            });
 
         let list = List::new(list_items);
         frame.render_widget(list, inner);
@@ -1045,17 +1032,10 @@ impl Modal {
                 }
                 None
             }
-            ModalContent::Confirm { .. } => {
-                if key.code == KeyCode::Enter {
-                    return Some(ModalResult::Confirmed);
-                }
-                None
-            }
-            ModalContent::Select {
-                items, selected, ..
-            } => match key.code {
+            ModalContent::OpenCodePending { .. } => None,
+            ModalContent::OpenCodeSessions { sessions, selected } => match key.code {
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected < items.len().saturating_sub(1) {
+                    if *selected < sessions.len().saturating_sub(1) {
                         *selected += 1;
                     }
                     None
@@ -1064,11 +1044,9 @@ impl Modal {
                     *selected = selected.saturating_sub(1);
                     None
                 }
-                KeyCode::Enter => {
-                    let idx = *selected;
-                    let value = items.get(idx).cloned().unwrap_or_default();
-                    Some(ModalResult::Selected(idx, value))
-                }
+                KeyCode::Enter => sessions
+                    .get(*selected)
+                    .map(|session| ModalResult::SendToSession(session.id.clone())),
                 _ => None,
             },
             ModalContent::KeyBindings { scroll, content_height, .. } => {
@@ -1948,4 +1926,24 @@ fn calculate_keybindings_visible_height(terminal_height: u16, content_height: u1
     let modal_height = (content_height + 4).min(terminal_height * 80 / 100).max(5);
     // Subtract 2 for top/bottom borders
     modal_height.saturating_sub(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_picker_sends_only_the_selected_id_on_enter() {
+        let sessions = ["ses_first", "ses_second"].map(|id| Session {
+            id: id.into(),
+            title: Some("Same title".into()),
+        });
+        let mut modal = Modal::opencode_sessions(sessions.into());
+        let mut press = |key| modal.handle_input(KeyEvent::new(key, KeyModifiers::NONE), 24);
+        assert!(press(KeyCode::Down).is_none());
+        assert!(
+            matches!(press(KeyCode::Enter), Some(ModalResult::SendToSession(id)) if id == "ses_second")
+        );
+        assert!(matches!(press(KeyCode::Esc), Some(ModalResult::Dismissed)));
+    }
 }

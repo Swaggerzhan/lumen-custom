@@ -8,7 +8,7 @@ use ratatui::{
 use crate::command::diff::context::{compute_context_lines, ContextLine};
 use crate::command::diff::highlight::{highlight_line_spans, FileHighlighter};
 use crate::command::diff::search::{MatchPanel, SearchState};
-use crate::command::diff::state::{Annotation, AnnotationTarget};
+use crate::command::diff::state::{Annotation, AnnotationTarget, DiffViewport};
 use crate::command::diff::theme;
 use crate::command::diff::{annotation::AnnotationEditor, state::TreeCache};
 
@@ -33,52 +33,50 @@ impl<'a, 'e> OverlaySlot<'a, 'e> {
             OverlaySlot::Editor(e) => &e.target,
         }
     }
+
+    fn follows(&self, line: &DiffLine) -> bool {
+        let target = self.target();
+        line.line_number(target.panel) == Some(target.end_line)
+    }
 }
 
-/// Build the file-level overlay slot list for a given file, weaving in the
-/// active editor when it targets this file (replacing the existing annotation
-/// when editing, appended at the end when creating).
-fn build_file_slots<'a, 'e>(
-    saved: &[&'a Annotation],
-    editor: Option<&'e AnnotationEditor<'e>>,
-    filename: &str,
-) -> Vec<OverlaySlot<'a, 'e>> {
-    let edit_id = editor
-        .filter(|e| e.filename == filename && matches!(e.target, AnnotationTarget::File))
-        .and_then(|e| e.id);
-    let mut slots: Vec<OverlaySlot<'a, 'e>> = saved
+// The reading cursor can be far from the hunk being reviewed. Keep the editor
+// on screen without moving the cursor or changing the annotation's target.
+fn keep_editor_visible<'a, 'e>(
+    overlays: &mut Vec<(usize, &'a OverlaySlot<'a, 'e>)>,
+    slots: &'a [OverlaySlot<'a, 'e>],
+    height: usize,
+) {
+    let Some(editor) = slots
         .iter()
-        .filter(|a| Some(a.id) != edit_id)
-        .map(|a| OverlaySlot::Saved(*a))
-        .collect();
-    if let Some(e) = editor {
-        if e.filename == filename && matches!(e.target, AnnotationTarget::File) {
-            slots.push(OverlaySlot::Editor(e));
-        }
+        .find(|slot| matches!(slot, OverlaySlot::Editor(_)))
+    else {
+        return;
+    };
+    let last = height.saturating_sub(editor.height());
+    match overlays
+        .iter_mut()
+        .find(|(_, slot)| matches!(slot, OverlaySlot::Editor(_)))
+    {
+        Some((row, _)) => *row = (*row).min(last),
+        None => overlays.push((last, editor)),
     }
-    slots
 }
 
 /// Build the line-range overlay slot list for a given file.
 fn build_line_slots<'a, 'e>(
-    saved: &[&'a Annotation],
+    saved: impl Iterator<Item = &'a Annotation>,
     editor: Option<&'e AnnotationEditor<'e>>,
     filename: &str,
 ) -> Vec<OverlaySlot<'a, 'e>> {
-    let edit_id = editor
-        .filter(|e| {
-            e.filename == filename && matches!(e.target, AnnotationTarget::LineRange { .. })
-        })
-        .and_then(|e| e.id);
+    let editor = editor.filter(|e| e.filename == filename);
+    let edit_id = editor.and_then(|e| e.id);
     let mut slots: Vec<OverlaySlot<'a, 'e>> = saved
-        .iter()
         .filter(|a| Some(a.id) != edit_id)
-        .map(|a| OverlaySlot::Saved(*a))
+        .map(OverlaySlot::Saved)
         .collect();
     if let Some(e) = editor {
-        if e.filename == filename && matches!(e.target, AnnotationTarget::LineRange { .. }) {
-            slots.push(OverlaySlot::Editor(e));
-        }
+        slots.push(OverlaySlot::Editor(e));
     }
     slots
 }
@@ -300,6 +298,40 @@ fn wrap_break_len(chars: &[(char, Style)], max_width: usize) -> (usize, usize) {
     }
 }
 
+fn wrapped_chunks(
+    chars: &[(char, Style)],
+    width: usize,
+    indent: usize,
+) -> impl Iterator<Item = &[(char, Style)]> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let remaining = &chars[start..];
+        if remaining.is_empty() {
+            return None;
+        }
+        let available = if start == 0 { width } else { width - indent };
+        let (take, advance) = wrap_break_len(remaining, available);
+        start += advance;
+        Some(&remaining[..take])
+    })
+}
+
+fn wrapped_height(line: &Option<(usize, String)>, panel_width: usize, indicator: bool) -> usize {
+    let Some((number, text)) = line else {
+        return 1;
+    };
+    let digits = (number.ilog10() as usize + 1).max(4);
+    let width = panel_width
+        .saturating_sub(digits + 2 + usize::from(indicator))
+        .max(1);
+    if panel_width == 0 || text.len() <= width {
+        return 1;
+    }
+    let chars = styled_chars(vec![Span::raw(text)]);
+    let indent = leading_indent_width_chars(&chars).min(width - 1);
+    wrapped_chunks(&chars, width, indent).count()
+}
+
 fn wrapped_diff_lines(
     prefix_spans: Vec<Span<'_>>,
     content_spans: Vec<Span<'_>>,
@@ -349,17 +381,8 @@ fn wrapped_diff_lines(
         (indent > 0).then(|| Span::styled(" ".repeat(indent), Style::default().bg(bg)));
 
     let mut lines = Vec::new();
-    let mut start = 0;
-    let mut first = true;
-    while start < chars.len() {
-        let available = if first {
-            content_width
-        } else {
-            content_width.saturating_sub(indent).max(1)
-        };
-        let remaining = &chars[start..];
-        let (take, next_start_delta) = wrap_break_len(remaining, available);
-        let mut line_spans = if first {
+    for (i, chunk) in wrapped_chunks(&chars, content_width, indent).enumerate() {
+        let mut line_spans = if i == 0 {
             prefix.clone()
         } else {
             let mut spans = blank_prefix.clone();
@@ -368,14 +391,8 @@ fn wrapped_diff_lines(
             }
             spans
         };
-        line_spans.extend(chars_to_spans(&remaining[..take]));
+        line_spans.extend(chars_to_spans(chunk));
         lines.push(Line::from(pad_line_bg(line_spans, target_width, bg)));
-
-        if next_start_delta == 0 {
-            break;
-        }
-        start += next_start_delta;
-        first = false;
     }
 
     lines
@@ -388,14 +405,18 @@ fn push_wrapped_diff_line(
     target_width: usize,
     bg: Color,
     wrap: bool,
+    is_cursor: bool,
 ) {
-    lines.extend(wrapped_diff_lines(
-        prefix_spans,
-        content_spans,
-        target_width,
-        bg,
-        wrap,
-    ));
+    let gutter = prefix_spans.len();
+    let mut rows = wrapped_diff_lines(prefix_spans, content_spans, target_width, bg, wrap);
+    if is_cursor {
+        for row in &mut rows {
+            for span in row.spans.iter_mut().skip(gutter) {
+                span.style = span.style.add_modifier(Modifier::UNDERLINED);
+            }
+        }
+    }
+    lines.extend(rows);
 }
 
 fn blank_diff_line(width: usize, bg: Color) -> Line<'static> {
@@ -989,35 +1010,23 @@ use crate::vcs::StackedCommitInfo;
 /// Compute side_by_side index ranges for line-range targets.
 /// Returns `(first_sbs_idx, last_sbs_idx, panel)` for each target that has matching lines.
 fn compute_target_index_ranges(
-    targets: &[AnnotationTarget],
+    slots: &[OverlaySlot],
     side_by_side: &[DiffLine],
 ) -> Vec<(usize, usize, DiffPanelFocus)> {
     let mut ranges = Vec::new();
-    for target in targets {
-        if let AnnotationTarget::LineRange { panel, start_line, end_line, .. } = target {
-            let mut first_idx: Option<usize> = None;
-            let mut last_idx: Option<usize> = None;
-            for (idx, dl) in side_by_side.iter().enumerate() {
-                if let Some(n) = dl.line_number(*panel) {
-                    if n >= *start_line && n <= *end_line {
-                        if first_idx.is_none() {
-                            first_idx = Some(idx);
-                        }
-                        last_idx = Some(idx);
-                    }
-                }
-            }
-            if let (Some(first), Some(last)) = (first_idx, last_idx) {
-                ranges.push((first, last, *panel));
-            }
+    for slot in slots {
+        let target = slot.target();
+        let mut indices = side_by_side.iter().enumerate().filter_map(|(idx, line)| {
+            let n = line.line_number(target.panel)?;
+            (target.start_line..=target.end_line)
+                .contains(&n)
+                .then_some(idx)
+        });
+        if let Some(first) = indices.next() {
+            ranges.push((first, indices.next_back().unwrap_or(first), target.panel));
         }
     }
     ranges
-}
-
-/// Collect line-range targets from a slot list.
-fn slot_targets(slots: &[OverlaySlot]) -> Vec<AnnotationTarget> {
-    slots.iter().map(|s| s.target().clone()).collect()
 }
 
 /// Check if a side_by_side index falls within any annotation range, optionally filtering by panel.
@@ -1031,36 +1040,46 @@ fn is_in_ann_range(
     })
 }
 
-/// Build the focus/annotation indicator span for a diff line.
-fn make_indicator_span(
-    in_focused: bool,
-    in_annotation: bool,
-    line_selected: bool,
-    bg: Color,
-    focus_style: Style,
-    annotation_style: Style,
-) -> Span<'static> {
-    let indicator = if in_focused {
-        Span::styled("▎", focus_style)
-    } else if in_annotation {
-        Span::styled("▍", annotation_style)
+fn annotation_indicator(in_annotation: bool, line_selected: bool) -> Span<'static> {
+    let ui = &theme::get().ui;
+    let indicator = if in_annotation {
+        Span::styled("▍", Style::default().fg(ui.highlight))
     } else {
-        Span::styled(" ", Style::default())
+        Span::raw(" ")
     };
     if line_selected {
-        let ind_bg = indicator.style.bg.unwrap_or(bg);
-        Span::styled(
-            indicator.content,
-            indicator.style.bg(blend_with_selection(ind_bg)),
-        )
+        indicator.bg(blend_with_selection(ui.bg))
     } else {
         indicator
     }
 }
 
-/// Total rendered height of file-level overlay slots.
-fn file_slots_height(slots: &[OverlaySlot]) -> usize {
-    slots.iter().map(|s| s.height()).sum()
+/// Mark hunk focus inside the existing number gutter, leaving the annotation column
+/// and code untouched. On the empty side of a change, only a focused row needs a gutter.
+fn line_number_span(
+    number: Option<usize>,
+    in_focused_hunk: bool,
+    fg: Color,
+    bg: Color,
+    line_selected: bool,
+) -> Option<Span<'static>> {
+    let ui = &theme::get().ui;
+    let text = match number {
+        Some(n) => format!("{n:4} "),
+        None if in_focused_hunk => "     ".to_owned(),
+        None => return None,
+    };
+    let (fg, bg) = if in_focused_hunk {
+        (ui.selection_fg, ui.selection_bg)
+    } else {
+        (fg, bg)
+    };
+    let bg = if line_selected {
+        blend_with_selection(if bg == Color::Reset { ui.bg } else { bg })
+    } else {
+        bg
+    };
+    Some(Span::styled(text, Style::default().fg(fg).bg(bg)))
 }
 
 /// Render annotation overlays at specified positions.
@@ -1118,8 +1137,7 @@ fn render_annotation_overlays(
         // For line-range annotations, show a gutter indicator connecting to the lines above.
         // Suppressed for new-panel annotations in side-by-side mode, where the indicator
         // is rendered on the shared border via buffer_mut() instead.
-        let has_gutter =
-            !suppress_gutter && matches!(annotation.target, AnnotationTarget::LineRange { .. });
+        let has_gutter = !suppress_gutter;
 
         // Add top border — gutter indicator continues into the box
         if has_gutter {
@@ -1227,13 +1245,7 @@ fn render_overlay_slot(
             }
             let height = editor.desired_height().min(available) as u16;
             let area = Rect::new(content_x, screen_y, content_width, height);
-            editor.render_inline(
-                frame,
-                area,
-                t.ui.highlight,
-                bg,
-                !suppress_gutter && matches!(editor.target, AnnotationTarget::LineRange { .. }),
-            );
+            editor.render_inline(frame, area, t.ui.highlight, bg, !suppress_gutter);
             *editor_rect = Some(area);
         }
     }
@@ -1241,11 +1253,10 @@ fn render_overlay_slot(
 
 #[allow(clippy::too_many_arguments)]
 /// Returns `(content_row_offset, annotation_overlay_gaps)`.
-/// - `content_row_offset`: the number of non-diff rows at the top
-///   (context lines + file annotation placeholders), used for mouse coordinate mapping.
+/// - `content_row_offset`: sticky context lines used for mouse coordinate mapping.
 /// - `annotation_overlay_gaps`: list of `(content_line_after, gap_height)` pairs describing
-///   inline annotation overlay gaps within the content area.
-pub fn render_diff(
+///   wrapped continuations and inline annotation gaps within the content area.
+pub fn render_diff<'a>(
     frame: &mut Frame,
     diff: &FileDiff,
     _file_diffs: &[FileDiff],
@@ -1254,7 +1265,7 @@ pub fn render_diff(
     sidebar_visible: &[usize],
     collapsed_dirs: &HashSet<String>,
     current_file: usize,
-    scroll: u16,
+    viewport: &mut DiffViewport,
     h_scroll: u16,
     watching: bool,
     show_sidebar: bool,
@@ -1277,11 +1288,10 @@ pub fn render_diff(
     stacked_total: usize,
     side_by_side: &[DiffLine],
     vcs_name: &str,
-    annotations: &[Annotation],
+    annotations: impl Iterator<Item = &'a Annotation>,
     selection: &Selection,
     old_highlighter: &FileHighlighter,
     new_highlighter: &FileHighlighter,
-    viewed_hunks: &HashSet<usize>,
     total_added: usize,
     total_removed: usize,
     editor: Option<&AnnotationEditor>,
@@ -1350,15 +1360,15 @@ pub fn render_diff(
         content_area
     };
 
+    let border_color = if focused_panel == FocusedPanel::DiffView {
+        t.ui.border_focused
+    } else {
+        t.ui.border_unfocused
+    };
+    let border_style = Style::default().fg(border_color);
+
     // Handle binary files - show a message instead of trying to diff
     if diff.is_binary {
-        let border_style = Style::default().fg(t.ui.border_unfocused);
-        let title_style = if focused_panel == FocusedPanel::DiffView {
-            Style::default().fg(t.ui.border_focused)
-        } else {
-            Style::default().fg(t.ui.border_unfocused)
-        };
-
         let message = Line::from(vec![Span::styled(
             "Binary file - not displayed",
             Style::default().fg(t.ui.text_muted),
@@ -1367,7 +1377,7 @@ pub fn render_diff(
             .alignment(ratatui::layout::Alignment::Center)
             .block(
                 Block::default()
-                    .title(Line::styled(format!(" {} ", diff.filename), title_style))
+                    .title(Line::styled(format!(" {} ", diff.filename), border_style))
                     .borders(Borders::ALL)
                     .border_style(border_style),
             );
@@ -1400,8 +1410,6 @@ pub fn render_diff(
     let is_new_file = diff.old_content.is_empty() && !diff.new_content.is_empty();
     let is_deleted_file = !diff.old_content.is_empty() && diff.new_content.is_empty();
 
-    // Track how many non-diff rows are at the top (context lines + file annotations)
-    let content_row_offset: usize;
     // Track inline annotation overlay gaps for mouse coordinate mapping
     let mut overlay_gaps: Vec<(usize, usize)> = Vec::new();
     // Track rendered annotation screen rects for click hit-testing
@@ -1409,56 +1417,112 @@ pub fn render_diff(
     // Tracks the screen rect of the inline editor, when one is rendered this frame.
     let mut editor_rect: Option<Rect> = None;
 
-    let border_style = Style::default().fg(t.ui.border_unfocused);
-    let title_style = if focused_panel == FocusedPanel::DiffView {
-        Style::default().fg(t.ui.border_focused)
-    } else {
-        Style::default().fg(t.ui.border_unfocused)
+    let focused_range = focused_hunk
+        .and_then(|i| {
+            let start = *hunks.get(i)?;
+            Some(start..hunks.get(i + 1).copied().unwrap_or(side_by_side.len()))
+        })
+        .unwrap_or(0..0);
+    let in_focused_hunk = |line: usize, change: ChangeType| {
+        focused_range.contains(&line) && !matches!(change, ChangeType::Equal)
     };
 
-    if is_new_file {
-        let visible_height = main_area.height.saturating_sub(2) as usize;
-        let new_context = compute_context_lines(
-            &diff.new_content,
+    let line_slots = build_line_slots(annotations, editor, &diff.filename);
+    let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
+
+    let (old_area, new_area) = match diff_fullscreen {
+        _ if is_new_file => (None, Some(main_area)),
+        _ if is_deleted_file => (Some(main_area), None),
+        DiffFullscreen::OldOnly => (Some(main_area), None),
+        DiffFullscreen::NewOnly => (None, Some(main_area)),
+        DiffFullscreen::None => {
+            let panels =
+                Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .split(main_area);
+            (Some(panels[0]), Some(panels[1]))
+        }
+    };
+    let old_row_target_width = old_area
+        .map(|area| area.width.saturating_sub(2) as usize + h_scroll as usize)
+        .unwrap_or(0);
+    let new_row_target_width = new_area
+        .map(|area| {
+            let borders = if old_area.is_some() { 1 } else { 2 };
+            area.width.saturating_sub(borders) as usize + h_scroll as usize
+        })
+        .unwrap_or(0);
+    let visible_height = main_area.height.saturating_sub(2) as usize;
+    let row_height = |idx: usize| {
+        let line = &side_by_side[idx];
+        let code_height = if settings.wrap {
+            wrapped_height(&line.old_line, old_row_target_width, true).max(wrapped_height(
+                &line.new_line,
+                new_row_target_width,
+                old_area.is_none(),
+            ))
+        } else {
+            1
+        };
+        code_height
+            + line_slots
+                .iter()
+                .filter(|s| s.follows(line))
+                .map(OverlaySlot::height)
+                .sum::<usize>()
+    };
+    let contexts = |top| {
+        let old = compute_context_lines(
+            &diff.old_content,
             &diff.filename,
-            &trees.new_file_trees,
-            scroll as usize,
+            &trees.old_file_trees,
+            top,
             &settings.context,
             settings.tab_width,
         );
-        let context_count = new_context.len();
-        let scroll_usize = scroll as usize;
+        let new = compute_context_lines(
+            &diff.new_content,
+            &diff.filename,
+            &trees.new_file_trees,
+            top,
+            &settings.context,
+            settings.tab_width,
+        );
+        let count = old
+            .len()
+            .max(new.len())
+            .min(visible_height.saturating_sub(1));
+        (old, new, count)
+    };
+    let mut context = contexts(viewport.top);
+    if editor.is_none() {
+        // Crossing a scope boundary can add sticky rows. Refit only when the
+        // available space shrinks so a cursor jump is visible in the same frame.
+        loop {
+            let previous_top = viewport.top;
+            let reserved = context.2;
+            viewport.fit(
+                side_by_side.len(),
+                visible_height.saturating_sub(reserved),
+                row_height,
+            );
+            if viewport.top == previous_top {
+                break;
+            }
+            context = contexts(viewport.top);
+            if context.2 <= reserved {
+                break;
+            }
+        }
+    }
+    let (old_context, new_context, context_count) = context;
+    let scroll_usize = viewport.top;
+    let content_height = visible_height.saturating_sub(context_count);
+    let visible_lines = &side_by_side[scroll_usize.min(side_by_side.len())
+        ..(scroll_usize + content_height).min(side_by_side.len())];
+    let cursor =
+        (focused_panel == FocusedPanel::DiffView && editor.is_none()).then_some(viewport.cursor);
 
-        // Get file-level annotations for this file
-        let file_annotations: Vec<&Annotation> = annotations
-            .iter()
-            .filter(|a| a.filename == diff.filename && matches!(a.target, AnnotationTarget::File))
-            .collect();
-
-        // Collect line-range annotations for this file (New panel only)
-        let line_annotations: Vec<&Annotation> = annotations
-            .iter()
-            .filter(|a| {
-                a.filename == diff.filename
-                    && matches!(a.target, AnnotationTarget::LineRange { .. })
-            })
-            .collect();
-
-        let file_slots = build_file_slots(&file_annotations, editor, &diff.filename);
-        let line_slots = build_line_slots(&line_annotations, editor, &diff.filename);
-
-        let annotation_height = file_slots_height(&file_slots);
-        content_row_offset = context_count + annotation_height;
-
-        let base_content_height = visible_height.saturating_sub(context_count);
-        let content_height = base_content_height.saturating_sub(annotation_height);
-
-        let visible_lines: Vec<&DiffLine> = side_by_side
-            .iter()
-            .skip(scroll_usize)
-            .take(content_height)
-            .collect();
-
+    if is_new_file {
         let mut new_lines: Vec<Line> = Vec::new();
         let mut slot_overlays: Vec<(usize, &OverlaySlot)> = Vec::new();
 
@@ -1473,23 +1537,6 @@ pub fn render_diff(
             );
         }
 
-        // Show file-level slots at top (annotations + editor when file-targeted)
-        for slot in &file_slots {
-            let num_lines = slot.height();
-            let slot_start = new_lines.len();
-            for _ in 0..num_lines {
-                new_lines.push(Line::from(vec![Span::raw("")]));
-            }
-            slot_overlays.push((slot_start, slot));
-        }
-
-        let line_targets = slot_targets(&line_slots);
-        let ann_index_ranges = compute_target_index_ranges(&line_targets, side_by_side);
-        let annotation_indicator_style = Style::default().fg(t.ui.highlight);
-        let focus_style = Style::default().fg(t.ui.border_focused);
-
-        let row_target_width = (main_area.width as usize).saturating_sub(2) + h_scroll as usize;
-
         for (i, diff_line) in visible_lines.iter().enumerate() {
             let line_idx = scroll_usize + i;
             let new_selection_range =
@@ -1497,36 +1544,18 @@ pub fn render_diff(
             let in_annotation = is_in_ann_range(line_idx, None, &ann_index_ranges);
             let new_line_selected =
                 new_selection_range.map_or(false, |(s, e)| s == 0 && e == usize::MAX);
-            let hunk_viewed = {
-                let h_idx = hunks.iter().rposition(|&h| h <= line_idx);
-                !matches!(diff_line.change_type, ChangeType::Equal)
-                    && h_idx.map_or(false, |idx| viewed_hunks.contains(&idx))
-            };
 
             if let Some((num, text)) = &diff_line.new_line {
-                let mut spans: Vec<Span> = Vec::new();
-                spans.push(make_indicator_span(
-                    false,
-                    in_annotation,
+                let mut spans = vec![annotation_indicator(in_annotation, new_line_selected)];
+                spans.extend(line_number_span(
+                    Some(*num),
+                    in_focused_hunk(line_idx, diff_line.change_type),
+                    t.diff.added_gutter_fg,
+                    t.diff.added_gutter_bg,
                     new_line_selected,
-                    bg,
-                    focus_style,
-                    annotation_indicator_style,
-                ));
-
-                let prefix = format!("{:4} ", num);
-                let gutter_bg = t.diff.added_gutter_bg;
-                let gutter_bg = if new_line_selected {
-                    blend_with_selection(gutter_bg)
-                } else {
-                    gutter_bg
-                };
-                spans.push(Span::styled(
-                    prefix,
-                    Style::default().fg(t.diff.added_gutter_fg).bg(gutter_bg),
                 ));
                 let matches = search_state.get_matches_for_line(line_idx, MatchPanel::New);
-                let line_bg = if hunk_viewed { bg } else { t.diff.added_bg };
+                let line_bg = t.diff.added_bg;
                 let content_spans = apply_search_highlight(
                     text,
                     &diff.filename,
@@ -1538,53 +1567,48 @@ pub fn render_diff(
                 );
                 let content_spans =
                     apply_selection_to_spans(content_spans, new_selection_range, line_bg);
+                let start = new_lines.len();
                 push_wrapped_diff_line(
                     &mut new_lines,
                     spans,
                     content_spans,
-                    row_target_width,
+                    new_row_target_width,
                     line_bg,
                     settings.wrap,
+                    cursor == Some(line_idx),
                 );
+                if new_lines.len() > start + 1 {
+                    overlay_gaps.push((i, new_lines.len() - start - 1));
+                }
             }
 
-            // Check if this line is the end_line for any line-range slot
-            for slot in &line_slots {
-                if let AnnotationTarget::LineRange { panel, end_line, .. } = slot.target() {
-                    if diff_line.line_number(*panel) == Some(*end_line) {
-                        let num_ann_lines = slot.height();
-                        let line_pos = new_lines.len();
-                        overlay_gaps.push((i, num_ann_lines));
-                        for _ in 0..num_ann_lines {
-                            new_lines.push(Line::from(vec![Span::raw("")]));
-                        }
-                        slot_overlays.push((line_pos, slot));
-                    }
-                }
+            for slot in line_slots.iter().filter(|s| s.follows(diff_line)) {
+                let height = slot.height();
+                overlay_gaps.push((i, height));
+                slot_overlays.push((new_lines.len(), slot));
+                new_lines.resize_with(new_lines.len() + height, Line::default);
             }
         }
 
         let new_para = Paragraph::new(new_lines).scroll((0, h_scroll)).block(
             Block::default()
-                .title(Line::styled(" [2] New File ", title_style))
+                .title(Line::styled(" [2] New File ", border_style))
                 .borders(Borders::ALL)
                 .border_style(border_style),
         );
         frame.render_widget(new_para, main_area);
 
-        // Render overlay slots (saved annotations + active editor)
-        let content_x = main_area.x + 1;
-        let content_start_y = main_area.y + 1;
-        let content_width = main_area.width.saturating_sub(2);
+        let viewport = main_area.inner(Margin::new(1, 1));
+        keep_editor_visible(&mut slot_overlays, &line_slots, visible_height);
         for &(line_pos, slot) in &slot_overlays {
             render_overlay_slot(
                 frame,
                 line_pos,
                 slot,
-                content_x,
-                content_start_y,
-                content_width,
-                main_area,
+                viewport.x,
+                viewport.y,
+                viewport.width,
+                viewport,
                 bg,
                 t,
                 false,
@@ -1593,48 +1617,6 @@ pub fn render_diff(
             );
         }
     } else if is_deleted_file {
-        let visible_height = main_area.height.saturating_sub(2) as usize;
-        let old_context = compute_context_lines(
-            &diff.old_content,
-            &diff.filename,
-            &trees.old_file_trees,
-            scroll as usize,
-            &settings.context,
-            settings.tab_width,
-        );
-        let context_count = old_context.len();
-        let scroll_usize = scroll as usize;
-
-        // Get file-level annotations for this file
-        let file_annotations: Vec<&Annotation> = annotations
-            .iter()
-            .filter(|a| a.filename == diff.filename && matches!(a.target, AnnotationTarget::File))
-            .collect();
-
-        // Collect line-range annotations for this file (Old panel only)
-        let line_annotations: Vec<&Annotation> = annotations
-            .iter()
-            .filter(|a| {
-                a.filename == diff.filename
-                    && matches!(a.target, AnnotationTarget::LineRange { .. })
-            })
-            .collect();
-
-        let file_slots = build_file_slots(&file_annotations, editor, &diff.filename);
-        let line_slots = build_line_slots(&line_annotations, editor, &diff.filename);
-
-        let annotation_height = file_slots_height(&file_slots);
-        content_row_offset = context_count + annotation_height;
-
-        let base_content_height = visible_height.saturating_sub(context_count);
-        let content_height = base_content_height.saturating_sub(annotation_height);
-
-        let visible_lines: Vec<&DiffLine> = side_by_side
-            .iter()
-            .skip(scroll_usize)
-            .take(content_height)
-            .collect();
-
         let mut old_lines: Vec<Line> = Vec::new();
         let mut slot_overlays: Vec<(usize, &OverlaySlot)> = Vec::new();
 
@@ -1649,23 +1631,6 @@ pub fn render_diff(
             );
         }
 
-        // Show file-level slots at top (annotations + editor when file-targeted)
-        for slot in &file_slots {
-            let num_lines = slot.height();
-            let slot_start = old_lines.len();
-            for _ in 0..num_lines {
-                old_lines.push(Line::from(vec![Span::raw("")]));
-            }
-            slot_overlays.push((slot_start, slot));
-        }
-
-        let line_targets = slot_targets(&line_slots);
-        let ann_index_ranges = compute_target_index_ranges(&line_targets, side_by_side);
-        let annotation_indicator_style = Style::default().fg(t.ui.highlight);
-        let focus_style = Style::default().fg(t.ui.border_focused);
-
-        let row_target_width = (main_area.width as usize).saturating_sub(2) + h_scroll as usize;
-
         for (i, diff_line) in visible_lines.iter().enumerate() {
             let line_idx = scroll_usize + i;
             let old_selection_range =
@@ -1673,36 +1638,18 @@ pub fn render_diff(
             let in_annotation = is_in_ann_range(line_idx, None, &ann_index_ranges);
             let old_line_selected =
                 old_selection_range.map_or(false, |(s, e)| s == 0 && e == usize::MAX);
-            let hunk_viewed = {
-                let h_idx = hunks.iter().rposition(|&h| h <= line_idx);
-                !matches!(diff_line.change_type, ChangeType::Equal)
-                    && h_idx.map_or(false, |idx| viewed_hunks.contains(&idx))
-            };
 
             if let Some((num, text)) = &diff_line.old_line {
-                let mut spans: Vec<Span> = Vec::new();
-                spans.push(make_indicator_span(
-                    false,
-                    in_annotation,
+                let mut spans = vec![annotation_indicator(in_annotation, old_line_selected)];
+                spans.extend(line_number_span(
+                    Some(*num),
+                    in_focused_hunk(line_idx, diff_line.change_type),
+                    t.diff.deleted_gutter_fg,
+                    t.diff.deleted_gutter_bg,
                     old_line_selected,
-                    bg,
-                    focus_style,
-                    annotation_indicator_style,
-                ));
-
-                let prefix = format!("{:4} ", num);
-                let gutter_bg = t.diff.deleted_gutter_bg;
-                let gutter_bg = if old_line_selected {
-                    blend_with_selection(gutter_bg)
-                } else {
-                    gutter_bg
-                };
-                spans.push(Span::styled(
-                    prefix,
-                    Style::default().fg(t.diff.deleted_gutter_fg).bg(gutter_bg),
                 ));
                 let matches = search_state.get_matches_for_line(line_idx, MatchPanel::Old);
-                let line_bg = if hunk_viewed { bg } else { t.diff.deleted_bg };
+                let line_bg = t.diff.deleted_bg;
                 let content_spans = apply_search_highlight(
                     text,
                     &diff.filename,
@@ -1714,35 +1661,32 @@ pub fn render_diff(
                 );
                 let content_spans =
                     apply_selection_to_spans(content_spans, old_selection_range, line_bg);
+                let start = old_lines.len();
                 push_wrapped_diff_line(
                     &mut old_lines,
                     spans,
                     content_spans,
-                    row_target_width,
+                    old_row_target_width,
                     line_bg,
                     settings.wrap,
+                    cursor == Some(line_idx),
                 );
+                if old_lines.len() > start + 1 {
+                    overlay_gaps.push((i, old_lines.len() - start - 1));
+                }
             }
 
-            // Check if this line is the end_line for any line-range slot
-            for slot in &line_slots {
-                if let AnnotationTarget::LineRange { panel, end_line, .. } = slot.target() {
-                    if diff_line.line_number(*panel) == Some(*end_line) {
-                        let num_ann_lines = slot.height();
-                        let line_pos = old_lines.len();
-                        overlay_gaps.push((i, num_ann_lines));
-                        for _ in 0..num_ann_lines {
-                            old_lines.push(Line::from(vec![Span::raw("")]));
-                        }
-                        slot_overlays.push((line_pos, slot));
-                    }
-                }
+            for slot in line_slots.iter().filter(|s| s.follows(diff_line)) {
+                let height = slot.height();
+                overlay_gaps.push((i, height));
+                slot_overlays.push((old_lines.len(), slot));
+                old_lines.resize_with(old_lines.len() + height, Line::default);
             }
         }
 
         let old_para = Paragraph::new(old_lines).scroll((0, h_scroll)).block(
             Block::default()
-                .title(Line::styled(" [2] Deleted File ", title_style))
+                .title(Line::styled(" [2] Deleted File ", border_style))
                 .borders(Borders::ALL)
                 .border_style(border_style),
         );
@@ -1752,6 +1696,7 @@ pub fn render_diff(
         let content_x = main_area.x + 1;
         let content_start_y = main_area.y + 1;
         let content_width = main_area.width.saturating_sub(2);
+        keep_editor_visible(&mut slot_overlays, &line_slots, visible_height);
         for &(line_pos, slot) in &slot_overlays {
             render_overlay_slot(
                 frame,
@@ -1769,71 +1714,9 @@ pub fn render_diff(
             );
         }
     } else {
-        let (old_area, new_area) = match diff_fullscreen {
-            DiffFullscreen::OldOnly => (Some(main_area), None),
-            DiffFullscreen::NewOnly => (None, Some(main_area)),
-            DiffFullscreen::None => {
-                let content_chunks = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                    .split(main_area);
-                (Some(content_chunks[0]), Some(content_chunks[1]))
-            }
-        };
-
-        let old_context = compute_context_lines(
-            &diff.old_content,
-            &diff.filename,
-            &trees.old_file_trees,
-            scroll as usize,
-            &settings.context,
-            settings.tab_width,
-        );
-        let new_context = compute_context_lines(
-            &diff.new_content,
-            &diff.filename,
-            &trees.new_file_trees,
-            scroll as usize,
-            &settings.context,
-            settings.tab_width,
-        );
-        let context_count = old_context.len().max(new_context.len());
-
-        let reference_area = old_area.or(new_area).unwrap_or(main_area);
-        let visible_height = reference_area.height.saturating_sub(2) as usize;
-        let scroll_usize = scroll as usize;
-
-        let content_height = visible_height.saturating_sub(context_count);
-        let visible_lines: Vec<&DiffLine> = side_by_side
-            .iter()
-            .skip(scroll_usize)
-            .take(content_height)
-            .collect();
-
         let mut old_lines: Vec<Line> = Vec::new();
         let mut new_lines: Vec<Line> = Vec::new();
         let mut slot_overlays: Vec<(usize, &OverlaySlot)> = Vec::new();
-
-        // Collect file-level annotations
-        let file_annotations: Vec<&Annotation> = annotations
-            .iter()
-            .filter(|a| a.filename == diff.filename && matches!(a.target, AnnotationTarget::File))
-            .collect();
-
-        // Collect line-range annotations for this file
-        let line_annotations: Vec<&Annotation> = annotations
-            .iter()
-            .filter(|a| {
-                a.filename == diff.filename
-                    && matches!(a.target, AnnotationTarget::LineRange { .. })
-            })
-            .collect();
-
-        let file_slots = build_file_slots(&file_annotations, editor, &diff.filename);
-        let line_slots = build_line_slots(&line_annotations, editor, &diff.filename);
-
-        let file_ann_height = file_slots_height(&file_slots);
-        content_row_offset = context_count + file_ann_height;
 
         if settings.context.enabled && context_count > 0 {
             if old_area.is_some() {
@@ -1858,84 +1741,14 @@ pub fn render_diff(
             }
         }
 
-        let hunk_index_for_line =
-            |line_idx: usize| -> Option<usize> { hunks.iter().rposition(|&h| h <= line_idx) };
-        let is_line_in_viewed_hunk = |line_idx: usize, change_type: ChangeType| -> bool {
-            if matches!(change_type, ChangeType::Equal) {
-                return false;
-            }
-            match hunk_index_for_line(line_idx) {
-                Some(idx) => viewed_hunks.contains(&idx),
-                None => false,
-            }
-        };
-
-        let is_in_focused_hunk = |line_idx: usize, change_type: ChangeType| -> bool {
-            if matches!(change_type, ChangeType::Equal) {
-                return false;
-            }
-            if let Some(hunk_idx) = focused_hunk {
-                if let Some(&hunk_start) = hunks.get(hunk_idx) {
-                    let hunk_end = hunks.get(hunk_idx + 1).copied().unwrap_or(usize::MAX);
-                    return line_idx >= hunk_start && line_idx < hunk_end;
-                }
-            }
-            false
-        };
-
-        // Add file-level slots at the top (after context lines)
-        for slot in &file_slots {
-            let num_lines = slot.height();
-            let slot_start = old_lines.len(); // same position in both panels
-            for _ in 0..num_lines {
-                if old_area.is_some() {
-                    old_lines.push(Line::from(vec![Span::raw("")]));
-                }
-                if new_area.is_some() {
-                    new_lines.push(Line::from(vec![Span::raw("")]));
-                }
-            }
-            slot_overlays.push((slot_start, slot));
-        }
-
-        let line_targets = slot_targets(&line_slots);
-        let ann_index_ranges = compute_target_index_ranges(&line_targets, side_by_side);
-
         // Track rendered rows for new-panel border annotation markers (paragraph-relative)
         let mut border_marker_rows: Vec<usize> = Vec::new();
-        let mut rendered_row = content_row_offset;
-
-        let focus_style = Style::default().fg(t.ui.border_focused);
-        let annotation_indicator_style = Style::default().fg(t.ui.highlight);
-
-        // Old panel always has full borders (Borders::ALL); the new panel drops its left
-        // border when shown alongside the old panel (sharing it with the old panel's right).
-        let old_row_target_width = old_area
-            .map(|a| (a.width as usize).saturating_sub(2))
-            .unwrap_or(0)
-            + h_scroll as usize;
-        let new_row_target_width = new_area
-            .map(|a| {
-                let borders = if old_area.is_some() { 1 } else { 2 };
-                (a.width as usize).saturating_sub(borders)
-            })
-            .unwrap_or(0)
-            + h_scroll as usize;
+        let mut rendered_row = context_count;
 
         for (i, diff_line) in visible_lines.iter().enumerate() {
             let line_idx = scroll_usize + i;
-            let in_focused = is_in_focused_hunk(line_idx, diff_line.change_type);
-            let hunk_viewed = is_line_in_viewed_hunk(line_idx, diff_line.change_type);
-            let mut style = DiffLineStyle::for_change_type(diff_line.change_type, bg, t);
-            if hunk_viewed {
-                // Drop colored bg from the code area; keep the gutter colored.
-                if style.old_bg.is_some() {
-                    style.old_bg = Some(bg);
-                }
-                if style.new_bg.is_some() {
-                    style.new_bg = Some(bg);
-                }
-            }
+            let focused = in_focused_hunk(line_idx, diff_line.change_type);
+            let style = DiffLineStyle::for_change_type(diff_line.change_type, bg, t);
 
             let old_selection_range =
                 get_selection_range_for_line(line_idx, DiffPanelFocus::Old, selection);
@@ -1950,7 +1763,6 @@ pub fn render_diff(
             if new_in_annotation {
                 border_marker_rows.push(rendered_row);
             }
-            rendered_row += 1;
 
             let old_line_selected =
                 old_selection_range.map_or(false, |(s, e)| s == 0 && e == usize::MAX);
@@ -1960,40 +1772,21 @@ pub fn render_diff(
             let new_start_len = new_lines.len();
 
             if old_area.is_some() {
-                let mut old_spans: Vec<Span> = Vec::new();
-                old_spans.push(make_indicator_span(
-                    in_focused,
-                    old_in_annotation,
+                let mut old_spans = vec![annotation_indicator(old_in_annotation, old_line_selected)];
+                old_spans.extend(line_number_span(
+                    diff_line.line_number(DiffPanelFocus::Old),
+                    focused,
+                    style.old_gutter_fg.unwrap_or(t.ui.line_number),
+                    style.old_gutter_bg.unwrap_or(Color::Reset),
                     old_line_selected,
-                    bg,
-                    focus_style,
-                    annotation_indicator_style,
                 ));
                 let mut old_line_pushed = false;
                 match &diff_line.old_line {
                     Some((num, _text)) => {
-                        let prefix = format!("{:4} ", num);
-                        let gutter_bg = style.old_gutter_bg.unwrap_or(Color::Reset);
-                        let gutter_bg = if old_line_selected {
-                            blend_with_selection(if gutter_bg == Color::Reset {
-                                bg
-                            } else {
-                                gutter_bg
-                            })
-                        } else {
-                            gutter_bg
-                        };
-                        old_spans.push(Span::styled(
-                            prefix,
-                            Style::default()
-                                .fg(style.old_gutter_fg.unwrap_or(t.ui.line_number))
-                                .bg(gutter_bg),
-                        ));
                         let matches = search_state.get_matches_for_line(line_idx, MatchPanel::Old);
 
                         // Use word-level rendering for modified lines if segments are available
                         let content_spans = if matches!(diff_line.change_type, ChangeType::Modified)
-                            && !hunk_viewed
                         {
                             if let Some(ref segments) = diff_line.old_segments {
                                 let emphasis_ranges = segments_to_emphasis_ranges(segments);
@@ -2043,12 +1836,12 @@ pub fn render_diff(
                             old_row_target_width,
                             style.old_bg.unwrap_or(bg),
                             settings.wrap,
+                            cursor == Some(line_idx),
                         );
                         old_line_pushed = true;
                     }
                     None => {
-                        // Fill the whole row (including the line-number gutter) with stripes,
-                        // extending past the visible viewport so horizontal scroll stays striped.
+                        // Fill the remaining width with stripes, including the horizontal overscroll.
                         let current_len: usize =
                             old_spans.iter().map(|s| s.content.chars().count()).sum();
                         let stripe_width = old_row_target_width.saturating_sub(current_len);
@@ -2068,40 +1861,22 @@ pub fn render_diff(
             if new_area.is_some() {
                 let mut new_spans: Vec<Span> = Vec::new();
                 if old_area.is_none() {
-                    new_spans.push(make_indicator_span(
-                        in_focused,
-                        new_in_annotation,
-                        new_line_selected,
-                        bg,
-                        focus_style,
-                        annotation_indicator_style,
-                    ));
+                    new_spans.push(annotation_indicator(new_in_annotation, new_line_selected));
                 }
+                new_spans.extend(line_number_span(
+                    diff_line.line_number(DiffPanelFocus::New),
+                    focused,
+                    style.new_gutter_fg.unwrap_or(t.ui.line_number),
+                    style.new_gutter_bg.unwrap_or(Color::Reset),
+                    new_line_selected,
+                ));
                 let mut new_line_pushed = false;
                 match &diff_line.new_line {
                     Some((num, _text)) => {
-                        let prefix = format!("{:4} ", num);
-                        let gutter_bg = style.new_gutter_bg.unwrap_or(Color::Reset);
-                        let gutter_bg = if new_line_selected {
-                            blend_with_selection(if gutter_bg == Color::Reset {
-                                bg
-                            } else {
-                                gutter_bg
-                            })
-                        } else {
-                            gutter_bg
-                        };
-                        new_spans.push(Span::styled(
-                            prefix,
-                            Style::default()
-                                .fg(style.new_gutter_fg.unwrap_or(t.ui.line_number))
-                                .bg(gutter_bg),
-                        ));
                         let matches = search_state.get_matches_for_line(line_idx, MatchPanel::New);
 
                         // Use word-level rendering for modified lines if segments are available
                         let content_spans = if matches!(diff_line.change_type, ChangeType::Modified)
-                            && !hunk_viewed
                         {
                             if let Some(ref segments) = diff_line.new_segments {
                                 let emphasis_ranges = segments_to_emphasis_ranges(segments);
@@ -2151,12 +1926,12 @@ pub fn render_diff(
                             new_row_target_width,
                             style.new_bg.unwrap_or(bg),
                             settings.wrap,
+                            cursor == Some(line_idx),
                         );
                         new_line_pushed = true;
                     }
                     None => {
-                        // Fill the whole row (including the line-number gutter) with stripes,
-                        // extending past the visible viewport so horizontal scroll stays striped.
+                        // Fill the remaining width with stripes, including the horizontal overscroll.
                         let current_len: usize =
                             new_spans.iter().map(|s| s.content.chars().count()).sum();
                         let stripe_width = new_row_target_width.saturating_sub(current_len);
@@ -2176,6 +1951,10 @@ pub fn render_diff(
             let old_row_count = old_lines.len().saturating_sub(old_start_len);
             let new_row_count = new_lines.len().saturating_sub(new_start_len);
             let row_count = old_row_count.max(new_row_count);
+            rendered_row += row_count;
+            if row_count > 1 {
+                overlay_gaps.push((i, row_count - 1));
+            }
             if old_area.is_some() {
                 for _ in old_row_count..row_count {
                     old_lines.push(blank_diff_line(
@@ -2193,35 +1972,16 @@ pub fn render_diff(
                 }
             }
 
-            // Check if this line is the end_line for any line-range slot
-            for slot in &line_slots {
-                if let AnnotationTarget::LineRange { panel, end_line, .. } = slot.target() {
-                    if diff_line.line_number(*panel) == Some(*end_line) {
-                        let num_lines = slot.height();
-
-                        let line_pos = if old_area.is_some() {
-                            old_lines.len()
-                        } else {
-                            new_lines.len()
-                        };
-
-                        // Record gap for mouse coordinate mapping:
-                        // `i` is the visible content line index after which this overlay appears
-                        overlay_gaps.push((i, num_lines));
-
-                        // Add placeholder lines to both panels to keep them in sync
-                        for _ in 0..num_lines {
-                            if old_area.is_some() {
-                                old_lines.push(Line::from(vec![Span::raw("")]));
-                            }
-                            if new_area.is_some() {
-                                new_lines.push(Line::from(vec![Span::raw("")]));
-                            }
-                            rendered_row += 1;
-                        }
-
-                        slot_overlays.push((line_pos, slot));
-                    }
+            for slot in line_slots.iter().filter(|s| s.follows(diff_line)) {
+                let height = slot.height();
+                overlay_gaps.push((i, height));
+                slot_overlays.push((rendered_row, slot));
+                rendered_row += height;
+                if old_area.is_some() {
+                    old_lines.resize_with(rendered_row, Line::default);
+                }
+                if new_area.is_some() {
+                    new_lines.resize_with(rendered_row, Line::default);
                 }
             }
         }
@@ -2232,7 +1992,7 @@ pub fn render_diff(
                 .scroll((0, h_scroll))
                 .block(
                     Block::default()
-                        .title(Line::styled(" [2] Old ", title_style))
+                        .title(Line::styled(" [2] Old ", border_style))
                         .borders(Borders::ALL)
                         .border_style(border_style),
                 );
@@ -2251,7 +2011,7 @@ pub fn render_diff(
                 .scroll((0, h_scroll))
                 .block(
                     Block::default()
-                        .title(Line::styled(" New ", title_style))
+                        .title(Line::styled(" New ", border_style))
                         .borders(new_borders)
                         .style(Style::default().bg(bg))
                         .border_style(border_style),
@@ -2278,52 +2038,22 @@ pub fn render_diff(
             }
         }
 
-        // Render overlay slots (saved annotations + active editor) per-panel for line-range,
-        // spanning both panels for file-level.
         let is_side_by_side = old_area.is_some() && new_area.is_some();
+        keep_editor_visible(&mut slot_overlays, &line_slots, visible_height);
         for &(line_pos, slot) in &slot_overlays {
-            let (overlay_x, overlay_width, overlay_start_y, suppress_gutter) = match slot.target() {
-                AnnotationTarget::File => {
-                    // File-level: span both panels
-                    let render_area = old_area.or(new_area).unwrap_or(main_area);
-                    let x = render_area.x + 1;
-                    let w = if is_side_by_side {
-                        old_area.unwrap().width + new_area.unwrap().width - 2
-                    } else {
-                        render_area.width.saturating_sub(2)
-                    };
-                    (x, w, render_area.y + 1, false)
-                }
-                AnnotationTarget::LineRange { panel, .. } => {
-                    // Line-range: render in the specific panel
-                    let is_new_panel = matches!(panel, DiffPanelFocus::New | DiffPanelFocus::None);
-                    let area = match panel {
-                        DiffPanelFocus::Old => old_area.unwrap_or(main_area),
-                        _ => new_area.unwrap_or(main_area),
-                    };
-                    // In side-by-side mode, new panel annotations use border markers on the
-                    // shared border (via buffer_mut) instead of an inline gutter indicator,
-                    // so suppress the gutter in the overlay.
-                    let suppress = is_new_panel && is_side_by_side;
-                    (
-                        area.x + 1,
-                        area.width.saturating_sub(2),
-                        area.y + 1,
-                        suppress,
-                    )
-                }
-            };
+            let is_new = slot.target().panel != DiffPanelFocus::Old;
+            let area = if is_new { new_area } else { old_area }.unwrap_or(main_area);
             render_overlay_slot(
                 frame,
                 line_pos,
                 slot,
-                overlay_x,
-                overlay_start_y,
-                overlay_width,
+                area.x + 1,
+                area.y + 1,
+                area.width.saturating_sub(2),
                 main_area,
                 bg,
                 t,
-                suppress_gutter,
+                is_new && is_side_by_side,
                 &mut annotation_rects,
                 &mut editor_rect,
             );
@@ -2336,20 +2066,13 @@ pub fn render_diff(
             let buf = frame.buffer_mut();
 
             for &(line_pos, slot) in &slot_overlays {
-                if let AnnotationTarget::LineRange { panel, .. } = slot.target() {
-                    if matches!(panel, DiffPanelFocus::New | DiffPanelFocus::None) {
-                        let num_rows = slot.height();
-                        for row_offset in 0..num_rows {
-                            let screen_row = content_start + line_pos as u16 + row_offset as u16;
-                            if screen_row < old_a.y + old_a.height - 1 {
-                                if let Some(cell) = buf
-                                    .cell_mut(ratatui::layout::Position::new(border_x, screen_row))
-                                {
-                                    cell.set_fg(t.ui.highlight);
-                                    cell.set_char('▎');
-                                }
-                            }
-                        }
+                if slot.target().panel == DiffPanelFocus::Old {
+                    continue;
+                }
+                for row in line_pos..(line_pos + slot.height()).min(visible_height) {
+                    if let Some(cell) = buf.cell_mut((border_x, content_start + row as u16)) {
+                        cell.set_fg(t.ui.highlight);
+                        cell.set_char('▎');
                     }
                 }
             }
@@ -2362,7 +2085,6 @@ pub fn render_diff(
         let junction_x = main_area.x;
         let top_y = main_area.y;
         let bottom_y = main_area.y + main_area.height.saturating_sub(1);
-        let border_color = t.ui.border_unfocused;
         let buf = frame.buffer_mut();
         if let Some(cell) = buf.cell_mut(ratatui::layout::Position::new(junction_x, top_y)) {
             cell.set_char('┬');
@@ -2395,6 +2117,131 @@ pub fn render_diff(
         },
     );
 
-    (content_row_offset, overlay_gaps, annotation_rects, editor_rect)
+    (context_count, overlay_gaps, annotation_rects, editor_rect)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::diff::{diff_algo::compute_side_by_side, types::FileStatus};
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn hunk_gutters_and_cursor_follow_aligned_rows_even_after_scrolling() {
+        use crate::command::diff::diff_algo::find_hunk_starts;
+
+        let settings = DiffViewSettings::default();
+        for (old, new, status, focus, start, panels) in [
+            ("", "one\ntwo\n", FileStatus::Added, 0, 0, 1),
+            ("one\ntwo\n", "", FileStatus::Deleted, 0, 0, 1),
+            (
+                "was\nsame\nbefore\ntail\n",
+                "now\nsame\nafter\nextra\ntail\n",
+                FileStatus::Modified, 1, 2, 2,
+            ),
+            (
+                "was\nsame\nbefore\nextra\ntail\n",
+                "now\nsame\nafter\ntail\n",
+                FileStatus::Modified, 1, 2, 2,
+            ),
+        ] {
+            let diff = FileDiff {
+                filename: "sample.txt".into(),
+                old_content: old.into(),
+                new_content: new.into(),
+                status,
+                is_binary: false,
+            };
+            let rows = compute_side_by_side(old, new, settings.tab_width);
+            let hunks = find_hunk_starts(&rows);
+            let old_hl = FileHighlighter::new(old, &diff.filename);
+            let new_hl = FileHighlighter::new(new, &diff.filename);
+            for scroll in [0, start + 1] {
+                let height = if scroll == 0 { 12 } else { 4 };
+                let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+                let mut viewport = DiffViewport::new(scroll);
+                let frame = terminal
+                    .draw(|frame| {
+                        render_diff(
+                            frame, &diff, &[], &TreeCache::default(), &[], &[], &HashSet::new(),
+                            0, &mut viewport, 0, false, false, FocusedPanel::DiffView,
+                            0, 0, 0, &HashSet::new(), &settings, hunks.len(), DiffFullscreen::None,
+                            &SearchState::default(), "HEAD", None, Some(focus), &hunks, false,
+                            None, 0, 0, &rows, "git", std::iter::empty(), &Selection::default(),
+                            &old_hl, &new_hl, 0, 0, None,
+                        );
+                    })
+                    .unwrap();
+                assert_eq!(viewport.top, scroll);
+                let rendered_rows = frame
+                    .buffer
+                    .content
+                    .chunks(80)
+                    .skip(1)
+                    .take(height as usize - 3);
+                for (idx, cells) in (scroll..rows.len()).zip(rendered_rows) {
+                    let highlighted = cells
+                        .iter()
+                        .filter(|c| c.bg == theme::get().ui.selection_bg)
+                        .count();
+                    let active = (start..start + 2).contains(&idx);
+                    assert_eq!(highlighted, if active { panels * 5 } else { 0 });
+                    assert_eq!(cells[6].symbol(), " ");
+                    if panels == 2 {
+                        assert_eq!(cells[44].symbol(), " ");
+                    }
+                    let cursor_at = |x: usize| cells[x].modifier.contains(Modifier::UNDERLINED);
+                    if panels == 2 {
+                        assert_eq!(cursor_at(7), idx == scroll && rows[idx].old_line.is_some());
+                        assert_eq!(cursor_at(45), idx == scroll && rows[idx].new_line.is_some());
+                    } else {
+                        assert_eq!(cursor_at(7), idx == scroll);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn added_file_editor_fits_even_when_the_hunk_ends_offscreen() {
+        let diff = FileDiff {
+            filename: "added.txt".into(),
+            old_content: String::new(),
+            new_content: "added\n".repeat(200),
+            status: FileStatus::Added,
+            is_binary: false,
+        };
+        let settings = DiffViewSettings::default();
+        let rows = compute_side_by_side("", &diff.new_content, settings.tab_width);
+        let old = FileHighlighter::new("", &diff.filename);
+        let new = FileHighlighter::new(&diff.new_content, &diff.filename);
+        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        // Room below the anchor, a partially clipped box, and an offscreen anchor.
+        for (end_line, expected_y) in [(2, 3), (14, 10), (200, 10)] {
+            let editor = AnnotationEditor::new(
+                diff.filename.clone(),
+                AnnotationTarget {
+                    panel: DiffPanelFocus::New,
+                    start_line: 1,
+                    end_line,
+                },
+            );
+            terminal
+                .draw(|frame| {
+                    let (_, _, _, rect) = render_diff(
+                        frame, &diff, &[], &TreeCache::default(), &[], &[], &HashSet::new(),
+                        0, &mut DiffViewport::new(0), 0, false, false, FocusedPanel::DiffView,
+                        0, 0, 0, &HashSet::new(),
+                        &settings, 1, DiffFullscreen::None, &SearchState::default(), "HEAD", None,
+                        Some(0), &[0], false, None, 0, 0, &rows, "git", std::iter::empty(),
+                        &Selection::default(), &old, &new, 200, 0, Some(&editor),
+                    );
+                    assert_eq!(
+                        rect,
+                        Some(Rect::new(1, expected_y, 78, editor.desired_height() as u16))
+                    );
+                })
+                .unwrap();
+        }
+    }
+}

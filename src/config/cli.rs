@@ -128,7 +128,7 @@ pub enum Commands {
         #[arg(short, long)]
         watch: bool,
 
-        /// Color theme (e.g., dracula, nord, gruvbox-dark, catppuccin-mocha)
+        /// Color theme (default: one-dark)
         #[arg(short, long)]
         theme: Option<String>,
 

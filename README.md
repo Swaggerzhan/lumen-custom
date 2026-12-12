@@ -13,7 +13,7 @@ Review `git diff`, commits, branches, or GitHub PRs side-by-side without leaving
 
 - Side-by-side diff viewer with tree-sitter syntax highlighting
 - Review GitHub Pull Requests with `lumen diff --pr 123`
-- Annotate selections, hunks, or whole files
+- Annotate diff hunks
 - Watch mode and stacked-commit review
 - Optional AI commit messages and change explanations (10+ providers)
 - Works with Git and Jujutsu (jj)
@@ -139,38 +139,36 @@ LUMEN_THEME=catppuccin-mocha lumen diff
 **Available themes:**
 | Theme | Value |
 |-------|-------|
-| Default (auto-detect) | `dark`, `light` |
+| Dark / Light | `dark`, `light` |
 | Catppuccin | `catppuccin-mocha`, `catppuccin-latte` |
 | Dracula | `dracula` |
 | Nord | `nord` |
-| One Dark | `one-dark` |
+| One Dark (default) | `one-dark` |
 | Gruvbox | `gruvbox-dark`, `gruvbox-light` |
 | Solarized | `solarized-dark`, `solarized-light` |
 | Flexoki | `flexoki-dark`, `flexoki-light` |
 
-Priority: CLI flag > config file > `LUMEN_THEME` env var > OS auto-detect.
+Priority: CLI flag > config file > `LUMEN_THEME` env var > `one-dark`.
 
 #### Selection & Annotations
 
-**Selection**: Click-drag in the content area for character-level selection, or on line numbers for line-level selection. Selected text can be copied or annotated.
+**Selection**: Click-drag in the content area for character-level selection, or on line numbers for line-level selection. Press `y` to copy.
 
-**Annotations**: Add review comments at three levels of granularity:
-- **Selection** — select lines with mouse, press `i` to annotate the selected range
-- **Hunk** — focus a hunk with `{`/`}`, press `i` to annotate the hunk
-- **File** — press `i` with no selection or hunk focus to annotate the whole file
+**Annotations**: Focus a hunk with `m` or `n`, then press `i` to annotate it. Moving the reading cursor or selecting text does not change the focused hunk.
 
 Annotated lines display a `▍` gutter indicator. Use `I` to view, edit, delete, copy, or export all annotations.
 
 #### Keybindings
 
-- `j/k` or arrow keys: Navigate
-- `{/}`: Jump between hunks
+- `j/k` or up/down arrows: Move the file tree cursor or the shared diff row cursor
+- `m` / `n`: Jump to the next / previous hunk
+- `/`: Search in the current file. In the diff panel, `↓` finds the next match; `↑` or `N` finds the previous match.
 - `w`: Toggle watch mode
 - `tab`: Toggle sidebar
 - `space`: Mark file as viewed
 - `e`: Open file in editor
 - `y`: Copy selection (or filename)
-- `i`: Annotate selection / hunk / file
+- `i`: Annotate the focused hunk
 - `I`: View all annotations
 - `ctrl+h/l`: Previous/next commit (stacked mode)
 - `?`: Show all keybindings
@@ -273,27 +271,18 @@ export LUMEN_AI_MODEL="gpt-5-mini"
 
 ## Coding Agent Integrations 🔅
 
-Use lumen as the review surface for your coding agent. When the agent finishes a turn, shell-escape to lumen, annotate the diff inline, and press `s` to send your annotations back as the agent's next prompt.
+Press `i` to annotate the focused hunk. Then choose how to deliver the review:
 
-```
-agent finishes turn → !lumen diff → annotate → press `s`
-→ stdout returns to the agent → agent fixes your notes
-```
+- **Send to OpenCode without leaving the diff:** With the OpenCode v2 `opencode` CLI on your `PATH`, press `s` to list sessions in the current project. Select one with `↑`/`↓` and press `Enter` to send **all** annotations as one message, or `Esc` to cancel. The annotations stay in Lumen.
+- **Print on exit:** Press `q` to exit and write all annotations to stdout. This does not require OpenCode. When stdout is captured, the TUI uses `/dev/tty` so the captured text contains no terminal escape codes.
 
-The mechanics are just stdin/stdout — no plugins, no extensions:
-
-- `s` in the diff TUI opens a confirmation modal. On `Enter`, lumen exits and writes the formatted annotations to stdout (the same text `y` copies to your clipboard).
-- The TUI auto-routes to `/dev/tty` when stdout is captured, so the agent receives clean text — no escape codes.
-
-Works with anything that has a shell-escape:
+For agents with a shell escape, use the stdout workflow:
 
 | Agent | How to trigger |
 |-------|----------------|
 | Claude Code | `!lumen diff` |
 | Codex | `!lumen diff` |
 | Any agent with shell access | `lumen diff` from a tool/bash call |
-
-Annotate with `i` (selection / hunk / file), press `s` → `Enter` to send. Press `q` to dismiss without sending.
 
 ## Advanced Configuration 🔅
 

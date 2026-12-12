@@ -53,15 +53,6 @@ impl FromStr for ThemePreset {
     }
 }
 
-impl ThemeMode {
-    pub fn detect() -> Self {
-        match terminal_light::luma() {
-            Ok(luma) if luma > 0.85 => ThemeMode::Light,
-            _ => ThemeMode::Dark,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct SyntaxColors {
     pub comment: Color,
@@ -132,6 +123,12 @@ pub struct Theme {
     pub syntax: SyntaxColors,
     pub diff: DiffColors,
     pub ui: UiColors,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::one_dark()
+    }
 }
 
 impl Theme {
@@ -254,13 +251,6 @@ impl Theme {
                 search_current_bg: Color::Rgb(255, 140, 0),
                 search_current_fg: Color::Black,
             },
-        }
-    }
-
-    pub fn from_mode(mode: ThemeMode) -> Self {
-        match mode {
-            ThemeMode::Dark => Self::dark(),
-            ThemeMode::Light => Self::light(),
         }
     }
 
@@ -955,7 +945,6 @@ impl Theme {
 }
 
 pub fn init(config_theme: Option<&str>) {
-    // Priority: config file > env var > OS auto-detect
     let theme_name = config_theme
         .map(|s| s.to_string())
         .or_else(|| std::env::var("LUMEN_THEME").ok());
@@ -965,15 +954,15 @@ pub fn init(config_theme: Option<&str>) {
             Ok(preset) => Theme::from_preset(preset),
             Err(err) => {
                 eprintln!("\x1b[33mwarning:\x1b[0m {}", err);
-                Theme::from_mode(ThemeMode::detect())
+                Theme::default()
             }
         }
     } else {
-        Theme::from_mode(ThemeMode::detect())
+        Theme::default()
     };
     let _ = THEME.set(theme);
 }
 
 pub fn get() -> &'static Theme {
-    THEME.get_or_init(|| Theme::from_mode(ThemeMode::detect()))
+    THEME.get_or_init(Theme::default)
 }

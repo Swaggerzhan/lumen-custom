@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::time::SystemTime;
 
 use tree_sitter::{Parser, Tree};
@@ -9,8 +10,9 @@ use crate::command::diff::highlight::FileHighlighter;
 
 use crate::command::diff::search::SearchState;
 use crate::command::diff::types::{
-    build_file_tree, CursorPosition, DiffFullscreen, DiffLine, DiffPanelFocus,
-    DiffViewSettings, FileDiff, FocusedPanel, Selection, SelectionMode, SidebarItem,
+    build_file_tree, ChangeType, CursorPosition, DiffComparison, DiffFullscreen, DiffLine,
+    DiffPanelFocus, DiffViewSettings, FileDiff, FocusedPanel, Selection, SelectionMode,
+    SidebarItem,
 };
 use crate::vcs::StackedCommitInfo;
 
@@ -19,6 +21,7 @@ pub enum PendingKey {
     #[default]
     None,
     G,
+    Window,
 }
 
 fn sidebar_item_path(item: &SidebarItem) -> &str {
@@ -69,20 +72,28 @@ fn build_sidebar_visible_indices(
     visible
 }
 
-/// The target of an annotation: either a whole file or a specific line range on one panel.
-#[derive(Clone)]
-pub enum AnnotationTarget {
-    /// Annotation applies to the whole file
-    File,
-    /// Annotation applies to a range of lines on a specific panel
-    LineRange {
-        panel: DiffPanelFocus,
-        start_line: usize,
-        end_line: usize,
-    },
+/// The focused hunk's line range on one side of the comparison.
+#[derive(Clone, Copy)]
+pub struct AnnotationTarget {
+    pub panel: DiffPanelFocus,
+    pub start_line: usize,
+    pub end_line: usize,
 }
 
-/// An annotation attached to a file or line range.
+impl AnnotationTarget {
+    fn line_range(panel: DiffPanelFocus, lines: &[DiffLine]) -> Option<Self> {
+        let mut numbers = lines.iter().filter_map(|line| line.line_number(panel));
+        let start_line = numbers.next()?;
+        let end_line = numbers.next_back().unwrap_or(start_line);
+        Some(Self {
+            panel,
+            start_line,
+            end_line,
+        })
+    }
+}
+
+/// An annotation attached to a reviewed hunk.
 ///
 /// Annotations allow users to add notes to code changes during review.
 /// Each annotation is uniquely identified by its `id`.
@@ -90,6 +101,7 @@ pub enum AnnotationTarget {
 pub struct Annotation {
     pub id: u64,
     pub filename: String,
+    pub comparison: DiffComparison,
     pub target: AnnotationTarget,
     pub content: String,
     pub created_at: SystemTime,
@@ -117,27 +129,23 @@ impl Annotation {
 
     /// Get a display label for the target type
     pub fn target_label(&self) -> &'static str {
-        match &self.target {
-            AnnotationTarget::File => "file",
-            AnnotationTarget::LineRange { panel, .. } => match panel {
-                DiffPanelFocus::Old => "old",
-                DiffPanelFocus::New => "new",
-                DiffPanelFocus::None => "new",
-            },
+        match self.target.panel {
+            DiffPanelFocus::Old => "old",
+            _ => "new",
         }
     }
 
     /// Get the line range display string
     pub fn line_range_display(&self) -> String {
-        match &self.target {
-            AnnotationTarget::File => String::new(),
-            AnnotationTarget::LineRange { start_line, end_line, .. } => {
-                if start_line == end_line {
-                    format!("L{}", start_line)
-                } else {
-                    format!("L{}-{}", start_line, end_line)
-                }
-            }
+        let AnnotationTarget {
+            start_line,
+            end_line,
+            ..
+        } = self.target;
+        if start_line == end_line {
+            format!("L{start_line}")
+        } else {
+            format!("L{start_line}-{end_line}")
         }
     }
 }
@@ -148,8 +156,82 @@ pub struct TreeCache {
     pub new_file_trees: HashMap<String, Tree>,
 }
 
+/// Both positions index aligned diff rows, not either file's line numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct DiffViewport {
+    pub top: usize,
+    pub cursor: usize,
+    follow_cursor: bool,
+}
+
+impl DiffViewport {
+    const SCROLLOFF: usize = 10;
+
+    pub fn new(cursor: usize) -> Self {
+        Self {
+            top: cursor.saturating_sub(Self::SCROLLOFF),
+            cursor,
+            follow_cursor: true,
+        }
+    }
+
+    pub fn move_to(&mut self, line: usize) {
+        self.cursor = line;
+        self.follow_cursor = true;
+    }
+
+    /// A mouse click or a search result pinned to the top must not shift under the user.
+    pub fn place_at(&mut self, line: usize) {
+        self.cursor = line;
+        self.follow_cursor = false;
+    }
+
+    pub fn scroll_by(&mut self, delta: isize, len: usize) {
+        let last = len.saturating_sub(1);
+        self.top = self.top.saturating_add_signed(delta).min(last);
+        self.place_at(self.cursor.saturating_add_signed(delta).min(last));
+    }
+
+    /// Keep the cursor inside the scroll margins. A wrapped row and its inline notes
+    /// use screen space, but neither introduces another cursor stop.
+    pub fn fit(&mut self, len: usize, height: usize, row_height: impl Fn(usize) -> usize) {
+        self.cursor = self.cursor.min(len.saturating_sub(1));
+        let height = height.max(1);
+        let margin = if self.follow_cursor {
+            Self::SCROLLOFF.min((height - 1) / 2)
+        } else {
+            0
+        };
+        let mut top = self.cursor;
+        let mut above = 0;
+        while top > 0 && (top > self.top || above < margin) {
+            let rows = row_height(top - 1);
+            if above + rows >= height - margin {
+                break;
+            }
+            above += rows;
+            top -= 1;
+        }
+
+        // Near EOF, use the space below the last row for more context above.
+        if len - top < height {
+            let mut used = above + (self.cursor..len).map(&row_height).sum::<usize>();
+            while used < height && top > 0 {
+                let rows = row_height(top - 1);
+                if used + rows > height {
+                    break;
+                }
+                used += rows;
+                top -= 1;
+            }
+        }
+        self.top = top;
+    }
+}
+
 pub struct AppState {
     pub file_diffs: Vec<FileDiff>,
+    pub comparison: DiffComparison,
     pub sidebar_items: Vec<SidebarItem>,
     pub sidebar_visible: Vec<usize>,
     pub collapsed_dirs: HashSet<String>,
@@ -157,13 +239,10 @@ pub struct AppState {
     pub sidebar_selected: usize,
     pub sidebar_scroll: usize,
     pub sidebar_h_scroll: u16,
-    pub scroll: u16,
+    pub viewport: DiffViewport,
     pub h_scroll: u16,
     pub focused_panel: FocusedPanel,
     pub viewed_files: HashSet<usize>,
-    /// Hunks marked as viewed, keyed by filename (stable across reloads).
-    /// Values are hunk indices within that file's `find_hunk_starts` result.
-    pub viewed_hunks: HashMap<String, HashSet<usize>>,
     pub show_sidebar: bool,
     pub settings: DiffViewSettings,
     pub diff_fullscreen: DiffFullscreen,
@@ -183,8 +262,6 @@ pub struct AppState {
     stacked_viewed_files: HashMap<String, HashSet<String>>,
     /// VCS backend name ("git" or "jj")
     pub vcs_name: &'static str,
-    /// The commit reference used to open the diff (e.g., "HEAD~2..HEAD", "main..feature")
-    pub diff_reference: Option<String>,
     // Selection state
     /// Which panel has selection focus
     pub diff_panel_focus: DiffPanelFocus,
@@ -207,10 +284,10 @@ pub struct AppState {
     pub cached_trees: TreeCache,
     /// Whether search matches need to be recomputed
     search_dirty: bool,
-    /// Number of non-content rows at the top of the rendered diff (context lines + file annotations).
+    /// Number of sticky context rows at the top of the rendered diff.
     /// Set by render_diff each frame, used by mouse handlers for coordinate mapping.
     pub content_row_offset: usize,
-    /// Annotation overlay gaps within the content area. Each entry is
+    /// Wrapped continuations and annotation gaps within the content area. Each entry is
     /// `(content_line_after, gap_height)` where `content_line_after` is the 0-based
     /// visible content line index after which an overlay gap of `gap_height` rows appears.
     /// Used by mouse handlers to correctly map screen rows to side_by_side indices.
@@ -244,7 +321,10 @@ fn compute_total_line_stats(file_diffs: &[FileDiff]) -> (usize, usize) {
 }
 
 impl AppState {
-    pub fn new(file_diffs: Vec<FileDiff>, focus_file: Option<&str>) -> Self {
+    pub fn new(
+        (file_diffs, comparison): (Vec<FileDiff>, DiffComparison),
+        focus_file: Option<&str>,
+    ) -> Self {
         let sidebar_items = build_file_tree(&file_diffs);
         let collapsed_dirs = HashSet::new();
         let sidebar_visible = build_sidebar_visible_indices(&sidebar_items, &collapsed_dirs);
@@ -269,23 +349,20 @@ impl AppState {
         };
         let settings = DiffViewSettings::default();
         let (total_added, total_removed) = compute_total_line_stats(&file_diffs);
-        let (scroll, focused_hunk) = if !file_diffs.is_empty() && current_file < file_diffs.len() {
+        let (cursor, focused_hunk) = if !file_diffs.is_empty() && current_file < file_diffs.len() {
             let diff = &file_diffs[current_file];
             let side_by_side =
                 compute_side_by_side(&diff.old_content, &diff.new_content, settings.tab_width);
             let hunks = find_hunk_starts(&side_by_side);
-            let scroll = hunks
-                .first()
-                .map(|&h| (h as u16).saturating_sub(5))
-                .unwrap_or(0);
             let focused = if hunks.is_empty() { None } else { Some(0) };
-            (scroll, focused)
+            (hunks.first().copied().unwrap_or(0), focused)
         } else {
             (0, None)
         };
 
         Self {
             file_diffs,
+            comparison,
             sidebar_items,
             sidebar_visible,
             collapsed_dirs,
@@ -293,11 +370,10 @@ impl AppState {
             sidebar_selected,
             sidebar_scroll: 0,
             sidebar_h_scroll: 0,
-            scroll,
+            viewport: DiffViewport::new(cursor),
             h_scroll: 0,
             focused_panel: FocusedPanel::default(),
             viewed_files: HashSet::new(),
-            viewed_hunks: HashMap::new(),
             show_sidebar: true,
             settings,
             diff_fullscreen: DiffFullscreen::default(),
@@ -313,7 +389,6 @@ impl AppState {
             current_commit_index: 0,
             stacked_viewed_files: HashMap::new(),
             vcs_name: "git", // Default, will be set by caller
-            diff_reference: None,
             diff_panel_focus: DiffPanelFocus::default(),
             selection: Selection::default(),
             is_dragging: false,
@@ -718,11 +793,6 @@ impl AppState {
         }
     }
 
-    /// Set the diff reference string (e.g., "HEAD~2..HEAD")
-    pub fn set_diff_reference(&mut self, reference: Option<String>) {
-        self.diff_reference = reference;
-    }
-
     /// Initialize stacked mode with commits
     pub fn init_stacked_mode(&mut self, commits: Vec<StackedCommitInfo>) {
         self.stacked_mode = true;
@@ -777,14 +847,16 @@ impl AppState {
 
     /// Reload file diffs, optionally unmarking changed files from viewed set.
     /// Preserves scroll position and current file when possible.
-    pub fn reload(&mut self, file_diffs: Vec<FileDiff>, changed_files: Option<&HashSet<String>>) {
+    pub fn reload(
+        &mut self,
+        (file_diffs, comparison): (Vec<FileDiff>, DiffComparison),
+        changed_files: Option<&HashSet<String>>,
+    ) {
         // Store current state to preserve
         let old_filename = self
             .file_diffs
             .get(self.current_file)
             .map(|f| f.filename.clone());
-        let old_scroll = self.scroll;
-        let old_h_scroll = self.h_scroll;
 
         // Convert viewed_files indices to filenames (to handle index changes after reload)
         let mut viewed_filenames: HashSet<String> = self
@@ -797,20 +869,15 @@ impl AppState {
         if let Some(changed) = changed_files {
             for filename in changed {
                 viewed_filenames.remove(filename);
-                self.viewed_hunks.remove(filename);
             }
         }
 
         self.file_diffs = file_diffs;
+        self.comparison = comparison;
         let (total_added, total_removed) = compute_total_line_stats(&self.file_diffs);
         self.total_added = total_added;
         self.total_removed = total_removed;
         self.sidebar_items = build_file_tree(&self.file_diffs);
-
-        // Retain annotations whose file still exists
-        let filenames: HashSet<&str> = self.file_diffs.iter().map(|f| f.filename.as_str()).collect();
-        self.annotations.retain(|ann| filenames.contains(ann.filename.as_str()));
-        self.viewed_hunks.retain(|fname, _| filenames.contains(fname.as_str()));
 
         // Convert viewed filenames back to indices in the new file_diffs
         self.viewed_files = self
@@ -822,29 +889,30 @@ impl AppState {
             .collect();
 
         // Preserve current file selection
-        if let Some(name) = old_filename {
-            self.current_file = self
-                .file_diffs
-                .iter()
-                .position(|f| f.filename == name)
-                .unwrap_or(0);
-        }
-        if self.current_file >= self.file_diffs.len() && !self.file_diffs.is_empty() {
-            self.current_file = self.file_diffs.len() - 1;
-        }
+        let preserved = old_filename
+            .as_ref()
+            .and_then(|name| self.file_diffs.iter().position(|f| f.filename == *name));
+        self.current_file = preserved.unwrap_or(0);
 
         self.rebuild_sidebar_visible();
 
         self.needs_reload = false;
         self.invalidate_cache(); // Clear cache after reload
 
-        // Preserve scroll position instead of resetting
-        if !self.file_diffs.is_empty() {
-            // Keep the old scroll position, but clamp to valid range
-            let total = self.total_lines();
-            let max_scroll = total.saturating_sub(10);
-            self.scroll = old_scroll.min(max_scroll as u16);
-            self.h_scroll = old_h_scroll;
+        if preserved.is_some() {
+            let last = self.total_lines().saturating_sub(1);
+            self.viewport.cursor = self.viewport.cursor.min(last);
+            self.viewport.top = self.viewport.top.min(self.viewport.cursor);
+            self.focused_hunk = self
+                .hunks_ref()
+                .len()
+                .checked_sub(1)
+                .map(|last| self.focused_hunk.unwrap_or(0).min(last));
+        } else if self.file_diffs.is_empty() {
+            self.viewport = DiffViewport::new(0);
+            self.focused_hunk = None;
+        } else {
+            self.select_file(self.current_file);
         }
     }
 
@@ -855,13 +923,39 @@ impl AppState {
         self.invalidate_cache(); // Clear cache for new file
 
         // Use cached computation
-        let hunks = self.get_hunks().to_vec();
-        self.scroll = hunks
-            .first()
-            .map(|&h| (h as u16).saturating_sub(5))
-            .unwrap_or(0);
+        let first = self.get_hunks().first().copied();
+        self.viewport = DiffViewport::new(first.unwrap_or(0));
         self.h_scroll = 0;
-        self.focused_hunk = if hunks.is_empty() { None } else { Some(0) };
+        self.focused_hunk = first.map(|_| 0);
+    }
+
+    pub fn move_cursor(&mut self, delta: isize) {
+        let last = self.total_lines().saturating_sub(1);
+        self.viewport
+            .move_to(self.viewport.cursor.saturating_add_signed(delta).min(last));
+    }
+
+    pub fn move_hunk(&mut self, forward: bool) {
+        self.ensure_cache();
+        let hunks = self.hunks_ref();
+        if hunks.is_empty() {
+            return;
+        }
+        let index = match (self.focused_hunk, forward) {
+            (Some(i), true) => (i + 1).min(hunks.len() - 1),
+            (Some(i), false) => i.saturating_sub(1),
+            (None, true) => hunks
+                .iter()
+                .position(|&h| h > self.viewport.cursor)
+                .unwrap_or(0),
+            (None, false) => hunks
+                .iter()
+                .rposition(|&h| h < self.viewport.cursor)
+                .unwrap_or(hunks.len() - 1),
+        };
+        self.viewport.move_to(hunks[index]);
+        self.focused_hunk = Some(index);
+        self.clear_selection();
     }
 
     /// Get annotation by id
@@ -869,22 +963,47 @@ impl AppState {
         self.annotations.iter().find(|a| a.id == id)
     }
 
-    /// Get all annotations for a file
-    #[allow(dead_code)]
-    pub fn get_annotations_for_file(&self, filename: &str) -> Vec<&Annotation> {
+    pub fn annotations_for_file<'a>(
+        &'a self,
+        filename: &'a str,
+    ) -> impl Iterator<Item = &'a Annotation> {
         self.annotations
             .iter()
-            .filter(|a| a.filename == filename)
-            .collect()
+            .filter(move |a| a.filename == filename && a.comparison == self.comparison)
+    }
+
+    /// Only the focused hunk is reviewed. Reading and copying text never retarget it.
+    pub fn annotation_target(&mut self) -> Option<AnnotationTarget> {
+        let index = self.focused_hunk?;
+        if self.file_diffs.get(self.current_file)?.is_binary {
+            return None;
+        }
+        self.ensure_cache();
+        let start = *self.hunks_ref().get(index)?;
+        let rows = &self.side_by_side_ref()[start..];
+        let end = rows
+            .iter()
+            .position(|row| matches!(row.change_type, ChangeType::Equal))
+            .unwrap_or(rows.len());
+        let hunk = &rows[..end];
+        AnnotationTarget::line_range(DiffPanelFocus::New, hunk)
+            .or_else(|| AnnotationTarget::line_range(DiffPanelFocus::Old, hunk))
     }
 
     /// Add a new annotation, returns its id
-    pub fn add_annotation(&mut self, filename: String, target: AnnotationTarget, content: String, created_at: SystemTime) -> u64 {
+    pub fn add_annotation(
+        &mut self,
+        filename: String,
+        target: AnnotationTarget,
+        content: String,
+        created_at: SystemTime,
+    ) -> u64 {
         let id = self.annotation_next_id;
         self.annotation_next_id += 1;
         self.annotations.push(Annotation {
             id,
             filename,
+            comparison: self.comparison.clone(),
             target,
             content,
             created_at,
@@ -904,110 +1023,58 @@ impl AppState {
         self.annotations.retain(|a| a.id != id);
     }
 
-    /// Format all annotations for export (GitHub PR review comment style).
-    ///
-    /// Uses `path`, `line`/`start_line`, and `side` references instead of
-    /// embedding full source code — matching the shape of the GitHub Pull
-    /// Request review comment API.
+    /// Preserve review order and the comparison that each comment was made against.
     pub fn format_annotations_for_export(&self) -> String {
         let mut result = String::new();
-
-        if let Some(ref reference) = self.diff_reference {
-            result.push_str(&format!("# {}\n\n", reference));
-        }
-
-        for (i, ann) in self.annotations.iter().enumerate() {
-            if i > 0 {
-                result.push_str("---\n\n");
+        let mut previous = None;
+        for ann in &self.annotations {
+            if !result.is_empty() {
+                result.push_str("\n\n");
             }
-
-            match &ann.target {
-                AnnotationTarget::File => {
-                    result.push_str(&format!("**{}**\n\n", ann.filename));
-                }
-                AnnotationTarget::LineRange { panel, start_line, end_line, .. } => {
-                    let side = match panel {
-                        DiffPanelFocus::Old => "LEFT",
-                        _ => "RIGHT",
-                    };
-                    if start_line == end_line {
-                        result.push_str(&format!(
-                            "**{}** line {} ({})\n\n",
-                            ann.filename, start_line, side,
-                        ));
-                    } else {
-                        result.push_str(&format!(
-                            "**{}** lines {}-{} ({})\n\n",
-                            ann.filename, start_line, end_line, side,
-                        ));
-                    }
-                }
+            if previous != Some(&ann.comparison) {
+                write!(
+                    result,
+                    "Compare: {} -> {}\n\n",
+                    ann.comparison.base, ann.comparison.target
+                )
+                .unwrap();
+                previous = Some(&ann.comparison);
             }
-
-            // Comment body
+            result.push_str(&ann.filename);
+            let AnnotationTarget {
+                start_line,
+                end_line,
+                ..
+            } = ann.target;
+            write!(result, ":{start_line}").unwrap();
+            if start_line != end_line {
+                write!(result, "-{end_line}").unwrap();
+            }
+            let revision = match ann.target.panel {
+                DiffPanelFocus::Old => &ann.comparison.base,
+                _ => &ann.comparison.target,
+            };
+            writeln!(result, " ({revision})").unwrap();
             result.push_str(&ann.content);
-            result.push_str("\n\n");
         }
-
-        result.trim_end().to_string()
+        result
     }
-}
-pub fn adjust_scroll_to_line(
-    line: usize,
-    scroll: u16,
-    visible_height: usize,
-    max_scroll: usize,
-) -> u16 {
-    let margin = 10usize;
-    let scroll_usize = scroll as usize;
-    let content_height = visible_height.saturating_sub(2);
-
-    let new_scroll = if line < scroll_usize + margin {
-        line.saturating_sub(margin) as u16
-    } else if line >= scroll_usize + content_height.saturating_sub(margin) {
-        (line.saturating_sub(content_height.saturating_sub(margin).saturating_sub(1))) as u16
-    } else {
-        scroll
-    };
-    new_scroll.min(max_scroll as u16)
-}
-
-/// Adjust scroll for hunk focus - only scrolls if the hunk line is outside the viewport.
-/// Uses a larger bottom margin to keep hunks visible with context below.
-pub fn adjust_scroll_for_hunk(
-    hunk_line: usize,
-    scroll: u16,
-    visible_height: usize,
-    max_scroll: usize,
-) -> u16 {
-    let top_margin = 5usize;
-    let bottom_margin = 25usize;
-    let scroll_usize = scroll as usize;
-    let content_height = visible_height.saturating_sub(2);
-
-    // Check if hunk is above the viewport (with top margin)
-    if hunk_line < scroll_usize + top_margin {
-        return (hunk_line.saturating_sub(top_margin) as u16).min(max_scroll as u16);
-    }
-
-    // Check if hunk is below the viewport (with bottom margin)
-    if hunk_line >= scroll_usize + content_height.saturating_sub(bottom_margin) {
-        return (hunk_line.saturating_sub(
-            content_height
-                .saturating_sub(bottom_margin)
-                .saturating_sub(1),
-        ) as u16)
-            .min(max_scroll as u16);
-    }
-
-    // Hunk is within viewport, don't scroll
-    scroll
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::command::diff::types::FileStatus;
+
+    fn working_tree(files: Vec<FileDiff>) -> (Vec<FileDiff>, DiffComparison) {
+        (
+            files,
+            DiffComparison {
+                base: "1511c0a".into(),
+                target: "working tree".into(),
+            },
+        )
+    }
 
     fn make_file_diff(filename: &str) -> FileDiff {
         FileDiff {
@@ -1027,7 +1094,7 @@ mod tests {
             make_file_diff("README.md"),
         ];
 
-        let state = AppState::new(diffs, Some("src/lib.rs"));
+        let state = AppState::new(working_tree(diffs), Some("src/lib.rs"));
 
         assert_eq!(state.file_diffs[state.current_file].filename, "src/lib.rs");
     }
@@ -1036,7 +1103,7 @@ mod tests {
     fn test_focus_none_selects_first_file_in_sidebar() {
         let diffs = vec![make_file_diff("bbb.rs"), make_file_diff("aaa.rs")];
 
-        let state = AppState::new(diffs, None);
+        let state = AppState::new(working_tree(diffs), None);
 
         // Sidebar sorts alphabetically, so aaa.rs (index 1) appears first
         assert_eq!(state.file_diffs[state.current_file].filename, "aaa.rs");
@@ -1046,7 +1113,7 @@ mod tests {
     fn test_focus_not_found_falls_back_to_first_in_sidebar() {
         let diffs = vec![make_file_diff("bbb.rs"), make_file_diff("aaa.rs")];
 
-        let state = AppState::new(diffs, Some("nonexistent.rs"));
+        let state = AppState::new(working_tree(diffs), Some("nonexistent.rs"));
 
         // Falls back to first file in sorted sidebar order
         assert_eq!(state.file_diffs[state.current_file].filename, "aaa.rs");
@@ -1060,7 +1127,7 @@ mod tests {
             make_file_diff("ccc.rs"),
         ];
 
-        let state = AppState::new(diffs, Some("ccc.rs"));
+        let state = AppState::new(working_tree(diffs), Some("ccc.rs"));
 
         if let Some(SidebarItem::File { file_index, .. }) = state.sidebar_item_at_visible(state.sidebar_selected) {
             assert_eq!(*file_index, state.current_file);
@@ -1073,9 +1140,163 @@ mod tests {
     fn test_focus_empty_diffs() {
         let diffs = vec![];
 
-        let state = AppState::new(diffs, Some("any.rs"));
+        let state = AppState::new(working_tree(diffs), Some("any.rs"));
 
         assert_eq!(state.current_file, 0);
         assert!(state.file_diffs.is_empty());
+    }
+
+    #[test]
+    fn export_uses_only_locations_and_verbatim_comments() {
+        let mut state = AppState::new(working_tree(vec![]), None);
+        assert!(state.format_annotations_for_export().is_empty());
+        let now = SystemTime::UNIX_EPOCH;
+        state.add_annotation(
+            "README.md".into(),
+            AnnotationTarget {
+                panel: DiffPanelFocus::New,
+                start_line: 21,
+                end_line: 23,
+            },
+            "评论1\n第二行".into(),
+            now,
+        );
+        state.add_annotation(
+            "release.sh".into(),
+            AnnotationTarget {
+                panel: DiffPanelFocus::Old,
+                start_line: 5,
+                end_line: 5,
+            },
+            "trailing space ".into(),
+            now,
+        );
+        assert_eq!(
+            state.format_annotations_for_export(),
+            "Compare: 1511c0a -> working tree\n\nREADME.md:21-23 (working tree)\n评论1\n第二行\n\nrelease.sh:5 (1511c0a)\ntrailing space "
+        );
+    }
+
+    #[test]
+    fn cursor_scrolloff_moves_only_at_the_margins_and_clamps_at_eof() {
+        let mut view = DiffViewport::new(0);
+        for (line, top) in [
+            (0, 0),
+            (29, 0),
+            (30, 1),
+            (60, 31),
+            (41, 31),
+            (40, 30),
+            (99, 60),
+            (0, 0),
+        ] {
+            view.move_to(line);
+            view.fit(100, 40, |_| 1);
+            assert_eq!(view.top, top, "cursor at {line}");
+        }
+        view.move_to(52);
+        view.fit(100, 9, |_| 1);
+        assert_eq!(view.top, 48);
+        view.fit(3, 9, |_| 1);
+        assert_eq!((view.cursor, view.top), (2, 0));
+        view.fit(0, 0, |_| 1);
+        assert_eq!((view.cursor, view.top), (0, 0));
+    }
+
+    #[test]
+    fn cursor_scrolloff_counts_screen_rows_not_cursor_stops() {
+        let mut view = DiffViewport::new(0);
+        let height = |line| if line == 10 { 5 } else { 1 };
+        view.move_to(25);
+        view.fit(100, 40, height);
+        assert_eq!(view.top, 0);
+        view.move_to(26);
+        view.fit(100, 40, height);
+        assert_eq!(view.top, 1);
+        view.move_to(11);
+        view.fit(100, 5, height);
+        assert_eq!((view.cursor, view.top), (11, 11));
+    }
+
+    #[test]
+    fn hunk_range_never_mixes_old_and_new_line_numbers() {
+        let file = FileDiff {
+            filename: "review.txt".into(),
+            old_content: "header\ngone1\ngone2\nkeep\nold1\nold2\nold3\n".into(),
+            new_content: "header\nkeep\nnew\n".into(),
+            status: FileStatus::Modified,
+            is_binary: false,
+        };
+        let mut state = AppState::new(working_tree(vec![file]), None);
+        assert_eq!(state.viewport.cursor, 1);
+        state.move_cursor(1);
+        assert_eq!(state.viewport.cursor, 2);
+        state.move_cursor(2);
+        assert_eq!(state.viewport.cursor, 4);
+        assert_eq!(state.focused_hunk, Some(0));
+        assert!(matches!(
+            state.annotation_target(),
+            Some(AnnotationTarget {
+                panel: DiffPanelFocus::Old,
+                start_line: 2,
+                end_line: 3,
+            })
+        ));
+        state.move_cursor(1);
+        state.move_hunk(true);
+        assert_eq!(state.viewport.cursor, 4);
+        assert!(matches!(
+            state.annotation_target(),
+            Some(AnnotationTarget {
+                panel: DiffPanelFocus::New,
+                start_line: 3,
+                end_line: 3,
+            })
+        ));
+
+        // Even a selection on the old side cannot change the review target.
+        state.start_selection(
+            DiffPanelFocus::Old,
+            CursorPosition { line: 5, column: 0 },
+            SelectionMode::Line,
+        );
+        assert!(matches!(
+            state.annotation_target(),
+            Some(AnnotationTarget {
+                panel: DiffPanelFocus::New,
+                start_line: 3,
+                end_line: 3,
+            })
+        ));
+        state.move_hunk(false);
+        assert_eq!((state.viewport.cursor, state.focused_hunk), (1, Some(0)));
+    }
+
+    #[test]
+    fn hunk_notes_keep_the_reviewed_revision_across_reload() {
+        let deleted = FileDiff {
+            filename: "gone.txt".into(),
+            old_content: "removed\n".into(),
+            new_content: String::new(),
+            status: FileStatus::Deleted,
+            is_binary: false,
+        };
+        let mut state = AppState::new(working_tree(vec![deleted]), None);
+        let target = state.annotation_target().unwrap();
+        let now = SystemTime::UNIX_EPOCH;
+        state.add_annotation("gone.txt".into(), target, "why?".into(), now);
+        state.focused_hunk = None;
+        assert!(state.annotation_target().is_none());
+        let other = DiffComparison {
+            base: "abcdef0".into(),
+            target: "1234567".into(),
+        };
+        state.reload((vec![make_file_diff("other.txt")], other), None);
+        let target = state.annotation_target().unwrap();
+        state.add_annotation("other.txt".into(), target, "ok".into(), now);
+        assert_eq!(
+            state.format_annotations_for_export(),
+            "Compare: 1511c0a -> working tree\n\ngone.txt:1 (1511c0a)\nwhy?\n\nCompare: abcdef0 -> 1234567\n\nother.txt:1 (1234567)\nok"
+        );
     }
 }

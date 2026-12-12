@@ -24,9 +24,7 @@ pub enum AnnotationEditorResult {
 
 const MIN_INNER_LINES: usize = 3;
 
-/// Inline annotation editor: a bordered textbox rendered in the same slot
-/// where the saved annotation overlay would live (below a line range, or
-/// at the top of the file for file-level annotations).
+/// Inline editor for the focused hunk's annotation.
 pub struct AnnotationEditor<'a> {
     textarea: TextArea<'a>,
     pub filename: String,

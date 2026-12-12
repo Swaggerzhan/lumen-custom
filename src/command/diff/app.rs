@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::{
     event::{
@@ -17,7 +17,7 @@ use ratatui::prelude::*;
 /// Writer that drives the TUI. Falls back to /dev/tty when stdout is
 /// captured (e.g. when an agent shim does `output=$(lumen diff)`),
 /// so the alternate-screen escapes don't pollute the captured stdout
-/// and we can reserve stdout for the annotation payload (`s` keybind).
+/// and we can reserve stdout for exported annotations.
 fn open_tui_writer() -> io::Result<Box<dyn Write + Send>> {
     if io::stdout().is_terminal() {
         return Ok(Box::new(io::stdout()));
@@ -41,15 +41,17 @@ use super::git::{
     get_current_branch, load_file_diffs, load_pr_file_diffs, load_single_commit_diffs,
 };
 use super::highlight;
+use super::opencode;
+use super::render::modal::OpenCodeUpdate;
 use super::render::{
     render_diff, render_empty_state, truncate_path, FilePickerItem, KeyBind, KeyBindSection, Modal,
     ModalContent, ModalFileStatus, ModalResult,
 };
-use super::state::{adjust_scroll_for_hunk, adjust_scroll_to_line, AppState, PendingKey};
+use super::state::{Annotation, AppState, DiffViewport, PendingKey};
 use super::theme;
 use super::types::{
-    ChangeType, CursorPosition, DiffFullscreen, DiffPanelFocus, FileStatus, FocusedPanel,
-    SelectionMode, SidebarItem,
+    CursorPosition, DiffComparison, DiffFullscreen, DiffPanelFocus, FileDiff, FileStatus,
+    FocusedPanel, SelectionMode, SidebarItem,
 };
 use super::watcher::{setup_watcher, WatchEvent};
 use super::{
@@ -74,8 +76,8 @@ fn navigate_stacked_commit(
     state.save_stacked_viewed_files();
     state.current_commit_index = new_index;
     if let Some(commit) = state.stacked_commits.get(new_index) {
-        let file_diffs = load_single_commit_diffs(&commit.commit_id, &options.file, backend);
-        state.reload(file_diffs, None);
+        let review = load_single_commit_diffs(&commit.commit_id, &options.file, backend);
+        state.reload(review, None);
         state.load_stacked_viewed_files();
         true
     } else {
@@ -90,6 +92,32 @@ fn ensure_sidebar_visible(state: &mut AppState, visible_height: usize) {
     } else if state.sidebar_selected < state.sidebar_scroll {
         state.sidebar_scroll = state.sidebar_selected;
     }
+}
+
+/// Consume navigation chords in normal mode only; input fields handle their own Ctrl+w.
+fn handle_navigation_chord(
+    state: &mut AppState,
+    key: event::KeyEvent,
+    visible_height: usize,
+) -> bool {
+    let pending = std::mem::take(&mut state.pending_key);
+    match (pending, key.code, key.modifiers) {
+        (PendingKey::Window, KeyCode::Char('h'), KeyModifiers::NONE) => {
+            state.show_sidebar = true;
+            state.focused_panel = FocusedPanel::Sidebar;
+            let height = visible_height.saturating_sub(1 + usize::from(state.stacked_mode));
+            ensure_sidebar_visible(state, height.max(1));
+        }
+        (PendingKey::Window, KeyCode::Char('l'), KeyModifiers::NONE) => {
+            state.focused_panel = FocusedPanel::DiffView;
+        }
+        (PendingKey::Window, _, _) => {} // Cancel the prefix without executing the second key.
+        (_, KeyCode::Char('w'), KeyModifiers::CONTROL) => state.pending_key = PendingKey::Window,
+        (PendingKey::G, KeyCode::Char('g'), _) => state.viewport.move_to(0),
+        (_, KeyCode::Char('g'), _) => state.pending_key = PendingKey::G,
+        _ => return false,
+    }
+    true
 }
 
 /// Compute the largest horizontal scroll offset that still keeps content
@@ -220,34 +248,61 @@ fn find_sbs_index_for_line(
 }
 
 /// Format an annotation for display in the annotations list.
-fn format_annotation_preview(annotation: &super::state::Annotation) -> String {
+fn format_annotation_preview(annotation: &Annotation) -> String {
     let preview = annotation.content.lines().next().unwrap_or("");
-    let preview = if preview.len() > 40 {
-        format!("{}...", &preview[..40])
+    let preview = if let Some((end, _)) = preview.char_indices().nth(40) {
+        format!("{}...", &preview[..end])
     } else {
         preview.to_string()
     };
     let truncated_filename = truncate_path(&annotation.filename, 30);
     let line_display = annotation.line_range_display();
     let label = annotation.target_label();
-    if line_display.is_empty() {
-        format!(
-            "{} [{}] | {} | {}",
-            truncated_filename,
-            label,
-            preview,
-            annotation.format_time()
-        )
-    } else {
-        format!(
-            "{}:{} [{}] | {} | {}",
-            truncated_filename,
-            line_display,
-            label,
-            preview,
-            annotation.format_time()
-        )
+    format!(
+        "{}:{} [{}] | {} | {}",
+        truncated_filename,
+        line_display,
+        label,
+        preview,
+        annotation.format_time()
+    )
+}
+
+fn focus_annotation(
+    state: &mut AppState,
+    id: u64,
+    options: &DiffOptions,
+    backend: &dyn VcsBackend,
+) -> Option<Annotation> {
+    let ann = state.get_annotation_by_id(id)?.clone();
+    if ann.comparison != state.comparison {
+        let index = state
+            .stacked_commits
+            .iter()
+            .position(|commit| commit.commit_id.starts_with(ann.comparison.target.as_str()))?;
+        if !navigate_stacked_commit(state, index, options, backend)
+            || ann.comparison != state.comparison
+        {
+            return None;
+        }
     }
+    let file = state
+        .file_diffs
+        .iter()
+        .position(|f| f.filename == ann.filename)?;
+    state.select_file(file);
+    if let Some(line) = find_sbs_index_for_line(
+        state.side_by_side_ref(),
+        ann.target.panel,
+        ann.target.start_line,
+    ) {
+        state.viewport = DiffViewport::new(line);
+        state.focused_hunk = state
+            .hunks_ref()
+            .partition_point(|&h| h <= line)
+            .checked_sub(1);
+    }
+    Some(ann)
 }
 
 pub fn run_app_with_pr(
@@ -256,7 +311,10 @@ pub fn run_app_with_pr(
     backend: &dyn VcsBackend,
 ) -> io::Result<()> {
     match load_pr_file_diffs(&pr_info) {
-        Ok(file_diffs) => run_app_internal(options, Some(pr_info), file_diffs, None, backend),
+        Ok(file_diffs) => {
+            let review = (file_diffs, pr_info.comparison());
+            run_app_internal(options, Some(pr_info), review, None, backend)
+        }
         Err(_) => std::process::exit(1),
     }
 }
@@ -266,8 +324,8 @@ pub fn run_app(
     pr_info: Option<PrInfo>,
     backend: &dyn VcsBackend,
 ) -> io::Result<()> {
-    let file_diffs = load_file_diffs(&options, backend);
-    run_app_internal(options, pr_info, file_diffs, None, backend)
+    let review = load_file_diffs(&options, backend);
+    run_app_internal(options, pr_info, review, None, backend)
 }
 
 pub fn run_app_stacked(
@@ -277,8 +335,8 @@ pub fn run_app_stacked(
 ) -> io::Result<()> {
     // Load the first commit's diff
     let first_commit = &commits[0];
-    let file_diffs = load_single_commit_diffs(&first_commit.commit_id, &options.file, backend);
-    run_app_internal(options, None, file_diffs, Some(commits), backend)
+    let review = load_single_commit_diffs(&first_commit.commit_id, &options.file, backend);
+    run_app_internal(options, None, review, Some(commits), backend)
 }
 
 /// Sync viewed files from GitHub to local state
@@ -293,10 +351,25 @@ fn sync_viewed_files_from_github(pr_info: &PrInfo, state: &mut AppState) {
     }
 }
 
+fn render_overlay(frame: &mut Frame, modal: Option<&Modal>, queued_at: Option<Instant>) {
+    if let Some(modal) = modal {
+        modal.render(frame);
+    } else if queued_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+        let area = frame.area();
+        let footer = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
+        let t = theme::get();
+        frame.render_widget(
+            ratatui::widgets::Paragraph::new(" Annotations queued in OpenCode ")
+                .style(Style::default().fg(t.ui.text_primary).bg(t.ui.bg)),
+            footer,
+        );
+    }
+}
+
 fn run_app_internal(
     options: DiffOptions,
-    pr_info: Option<PrInfo>,
-    file_diffs: Vec<super::types::FileDiff>,
+    mut pr_info: Option<PrInfo>,
+    review: (Vec<FileDiff>, DiffComparison),
     stacked_commits: Option<Vec<StackedCommitInfo>>,
     backend: &dyn VcsBackend,
 ) -> io::Result<()> {
@@ -304,11 +377,11 @@ fn run_app_internal(
     highlight::init();
 
     // Initialize state before TUI so we can sync viewed files
-    let mut state = AppState::new(file_diffs, options.focus.as_deref());
+    let mut state = AppState::new(review, options.focus.as_deref());
     state.settings.wrap = options.wrap;
     state.set_vcs_name(backend.name());
 
-    // Set diff reference for annotation export context
+    // The footer displays the requested ref; annotations use the resolved comparison.
     let diff_ref_str = if let Some(pr) = &pr_info {
         Some(format!(
             "PR #{} ({}...{})",
@@ -322,7 +395,6 @@ fn run_app_internal(
             CommitReference::RangeToWorkingTree { from } => format!("{}..-", from),
         })
     };
-    state.set_diff_reference(diff_ref_str);
 
     // Initialize stacked mode if commits were provided
     if let Some(commits) = stacked_commits {
@@ -373,37 +445,66 @@ fn run_app_internal(
     let mut annotation_editor: Option<AnnotationEditor> = None;
     let mut pending_watch_event: Option<WatchEvent> = None;
     let mut pending_events: VecDeque<Event> = VecDeque::new();
-    let mut send_annotations_on_exit = false;
+    let mut print_annotations_on_exit = false;
+    let mut queued_at = None;
 
     'main: loop {
+        if let Some(result) = active_modal.as_ref().and_then(Modal::opencode_result) {
+            active_modal = match result {
+                Ok(OpenCodeUpdate::Sessions(sessions)) if sessions.is_empty() => Some(Modal::info(
+                    "OpenCode",
+                    "No sessions found for this project.",
+                )),
+                Ok(OpenCodeUpdate::Sessions(sessions)) => Some(Modal::opencode_sessions(sessions)),
+                Ok(OpenCodeUpdate::Queued) => {
+                    queued_at = Some(Instant::now());
+                    None
+                }
+                Err(message) => Some(Modal::info("OpenCode", message)),
+            };
+        }
         if let Some(ref rx) = watch_rx {
             match rx.try_recv() {
                 Ok(event) => {
                     state.needs_reload = true;
-                    pending_watch_event = Some(event);
+                    if let Some(pending) = &mut pending_watch_event {
+                        pending.changed_files.extend(event.changed_files);
+                    } else {
+                        pending_watch_event = Some(event);
+                    }
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {}
             }
         }
 
-        if state.needs_reload {
-            let file_diffs = if let Some(ref pr) = pr_info {
-                // In PR mode, reload from GitHub
-                match load_pr_file_diffs(pr) {
-                    Ok(diffs) => diffs,
+        // Keep the comparison stable between opening an annotation and saving it.
+        if state.needs_reload && annotation_editor.is_none() {
+            let review = if let Some(ref pr) = pr_info {
+                match pr.refresh().and_then(|updated| {
+                    let files = load_pr_file_diffs(&updated)?;
+                    Ok((files, updated))
+                }) {
+                    Ok((files, updated)) => {
+                        let comparison = updated.comparison();
+                        pr_info = Some(updated);
+                        (files, comparison)
+                    }
                     Err(e) => {
                         eprintln!("Warning: failed to reload PR diffs: {}", e);
-                        Vec::new()
+                        state.needs_reload = false;
+                        continue;
                     }
                 }
+            } else if let Some(commit) = state.current_commit() {
+                load_single_commit_diffs(&commit.commit_id, &options.file, backend)
             } else {
                 load_file_diffs(&options, backend)
             };
 
             // Pass changed files to reload so it can unmark them from viewed
             let changed_files = pending_watch_event.take().map(|e| e.changed_files);
-            state.reload(file_diffs, changed_files.as_ref());
+            state.reload(review, changed_files.as_ref());
 
             // Re-sync viewed files from GitHub in PR mode
             if let Some(ref pr) = pr_info {
@@ -414,9 +515,7 @@ fn run_app_internal(
         if state.file_diffs.is_empty() {
             terminal.draw(|frame| {
                 render_empty_state(frame, state.watching);
-                if let Some(ref modal) = active_modal {
-                    modal.render(frame);
-                }
+                render_overlay(frame, active_modal.as_ref(), queued_at);
             })?;
         } else {
             // Use cached side_by_side (avoids recomputing diff every frame during drag etc.)
@@ -428,18 +527,13 @@ fn run_app_internal(
             let hunks = state.hunks_ref();
             let (old_hl, new_hl) = state.highlighters_ref().unwrap();
             let hunk_count = hunks.len();
-            let empty_viewed_hunks: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
-            let viewed_hunks_for_file = state
-                .viewed_hunks
-                .get(&diff.filename)
-                .unwrap_or(&empty_viewed_hunks);
             let branch_fallback = get_current_branch(backend);
-            let commit_ref = state.diff_reference.as_deref().unwrap_or(&branch_fallback);
+            let commit_ref = diff_ref_str.as_deref().unwrap_or(&branch_fallback);
             let row_offset = std::cell::Cell::new(0usize);
             let gaps_cell = std::cell::RefCell::new(Vec::new());
             let rects_cell = std::cell::RefCell::new(Vec::new());
             let editor_rect_cell: std::cell::Cell<Option<ratatui::layout::Rect>> = std::cell::Cell::new(None);
+            let mut viewport = state.viewport;
             terminal.draw(|frame| {
                 let (offset, gaps, rects, er) = render_diff(
                     frame,
@@ -450,7 +544,7 @@ fn run_app_internal(
                     &state.sidebar_visible,
                     &state.collapsed_dirs,
                     state.current_file,
-                    state.scroll,
+                    &mut viewport,
                     if state.settings.wrap {
                         0
                     } else {
@@ -477,11 +571,10 @@ fn run_app_internal(
                     state.stacked_commits.len(),
                     &side_by_side,
                     state.vcs_name,
-                    &state.annotations,
+                    state.annotations_for_file(&diff.filename),
                     &state.selection,
                     old_hl,
                     new_hl,
-                    viewed_hunks_for_file,
                     state.total_added,
                     state.total_removed,
                     annotation_editor.as_ref(),
@@ -514,7 +607,7 @@ fn run_app_internal(
 
                     let sel = &state.selection;
                     let (_, sel_end) = sel.normalized_range();
-                    let scroll_usize = state.scroll as usize;
+                    let scroll_usize = viewport.top;
 
                     if sel_end.line >= scroll_usize {
                         let content_y = sel_end.line - scroll_usize;
@@ -538,7 +631,7 @@ fn run_app_internal(
                         };
 
                         if panel_w > 0 && screen_y < term.height.saturating_sub(1) {
-                            let tip_w: u16 = 27;
+                            let tip_w: u16 = 15;
                             let tip_h: u16 = 1;
 
                             let cx = layout.content_x_offset(sel.panel);
@@ -551,9 +644,7 @@ fn run_app_internal(
                             let key_style = Style::default().fg(t.ui.text_primary).bg(bg).bold();
                             let desc_style = Style::default().fg(t.ui.text_muted).bg(bg);
                             let tip_line = Line::from(vec![
-                                Span::styled(" i", key_style),
-                                Span::styled(" annotate ", desc_style),
-                                Span::styled("y", key_style),
+                                Span::styled(" y", key_style),
                                 Span::styled(" copy ", desc_style),
                                 Span::styled("esc", key_style),
                                 Span::styled("   ", desc_style),
@@ -572,10 +663,9 @@ fn run_app_internal(
                 *gaps_cell.borrow_mut() = gaps;
                 // Editor is rendered inline by render_diff above; only the modal
                 // (annotations list, file picker, etc.) sits on top of everything.
-                if let Some(ref modal) = active_modal {
-                    modal.render(frame);
-                }
+                render_overlay(frame, active_modal.as_ref(), queued_at);
             })?;
+            state.viewport = viewport;
             state.content_row_offset = row_offset.get();
             state.annotation_overlay_gaps = gaps_cell.into_inner();
             state.annotation_rects = rects_cell.into_inner();
@@ -590,13 +680,7 @@ fn run_app_internal(
         // Process all pending events
         while let Some(current_event) = pending_events.pop_front() {
             let visible_height = terminal.size()?.height.saturating_sub(2) as usize;
-            let bottom_padding = 5;
-            let max_scroll = if !state.file_diffs.is_empty() {
-                let total_lines = state.total_lines();
-                total_lines.saturating_sub(visible_height.saturating_sub(bottom_padding))
-            } else {
-                0
-            };
+            let total_lines = state.total_lines();
 
             match current_event {
                 Event::Key(key)
@@ -610,11 +694,10 @@ fn run_app_internal(
                         KeyCode::Enter => {
                             state.search_state.confirm();
                             if state.search_state.has_query() {
-                                if let Some(line) = state
-                                    .search_state
-                                    .jump_to_first_match(state.scroll as usize)
+                                if let Some(line) =
+                                    state.search_state.jump_to_first_match(state.viewport.top)
                                 {
-                                    state.scroll = line.saturating_sub(5) as u16;
+                                    state.viewport.move_to(line);
                                 }
                             }
                         }
@@ -662,7 +745,7 @@ fn run_app_internal(
                                     // New annotation
                                     state.add_annotation(
                                         editor.filename.clone(),
-                                        editor.target.clone(),
+                                        editor.target,
                                         content,
                                         editor.created_at(),
                                     );
@@ -699,60 +782,23 @@ fn run_app_internal(
                                     }
                                     active_modal = None;
                                 }
-                                ModalResult::AnnotationJump { annotation_id } => {
-                                    if let Some(ann) = state.get_annotation_by_id(annotation_id) {
-                                        let filename = ann.filename.clone();
-                                        let target = ann.target.clone();
-                                        // Find and switch to the file
-                                        if let Some(file_index) = state
-                                            .file_diffs
-                                            .iter()
-                                            .position(|f| f.filename == filename)
-                                        {
-                                            state.select_file(file_index);
-                                            // Scroll to annotation's line range
-                                            if let super::state::AnnotationTarget::LineRange {
-                                                panel,
-                                                start_line,
-                                                ..
-                                            } = &target
-                                            {
-                                                state.ensure_cache();
-                                                let sbs = state.side_by_side_ref();
-                                                // Find the side_by_side index for start_line
-                                                if let Some(sbs_idx) = find_sbs_index_for_line(
-                                                    sbs,
-                                                    *panel,
-                                                    *start_line,
-                                                ) {
-                                                    state.scroll = adjust_scroll_to_line(
-                                                        sbs_idx,
-                                                        state.scroll,
-                                                        visible_height,
-                                                        max_scroll,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    active_modal = None;
-                                }
-                                ModalResult::AnnotationEdit { annotation_id } => {
-                                    if let Some(ann) = state.get_annotation_by_id(annotation_id) {
-                                        let editor = AnnotationEditor::new(
-                                            ann.filename.clone(),
-                                            ann.target.clone(),
-                                        )
-                                        .with_existing(ann.id, &ann.content, ann.created_at);
-                                        // Jump to the file
-                                        let filename = ann.filename.clone();
-                                        if let Some(file_index) = state
-                                            .file_diffs
-                                            .iter()
-                                            .position(|f| f.filename == filename)
-                                        {
-                                            state.select_file(file_index);
-                                        }
+                                ModalResult::AnnotationJump { annotation_id }
+                                | ModalResult::AnnotationEdit { annotation_id } => {
+                                    let Some(ann) = focus_annotation(
+                                        &mut state,
+                                        annotation_id,
+                                        &options,
+                                        backend,
+                                    ) else {
+                                        active_modal = Some(Modal::info(
+                                            "Annotation",
+                                            "This file or revision is no longer in the diff. The annotation can still be exported.",
+                                        ));
+                                        continue;
+                                    };
+                                    if matches!(result, ModalResult::AnnotationEdit { .. }) {
+                                        let editor = AnnotationEditor::new(ann.filename, ann.target)
+                                            .with_existing(ann.id, &ann.content, ann.created_at);
                                         annotation_editor = Some(editor);
                                     }
                                     active_modal = None;
@@ -808,9 +854,15 @@ fn run_app_internal(
                                         }
                                     }
                                 }
-                                ModalResult::Confirmed => {
-                                    send_annotations_on_exit = true;
-                                    break 'main;
+                                ModalResult::SendToSession(id) => {
+                                    let text = state.format_annotations_for_export();
+                                    active_modal = Some(Modal::opencode_request(
+                                        "Sending annotations…",
+                                        move || {
+                                            opencode::send_annotations(&id, &text)?;
+                                            Ok(OpenCodeUpdate::Queued)
+                                        },
+                                    ));
                                 }
                                 ModalResult::JumpToLine {
                                     file_index,
@@ -819,11 +871,6 @@ fn run_app_internal(
                                 } => {
                                     // Reveal + switch to the target file, then pin the
                                     // matched sbs line to the top of the content area.
-                                    // The diff view renders sticky-context rows and any
-                                    // file-level annotation slots ABOVE scroll=0, so
-                                    // setting scroll = sbs_line_index lands the line
-                                    // right beneath those — exactly where the user
-                                    // expects "pinned to the top" to be.
                                     state.reveal_file(file_index);
                                     state.select_file(file_index);
                                     if let Some(idx) =
@@ -834,17 +881,11 @@ fn run_app_internal(
                                             terminal.size()?.height.saturating_sub(5) as usize;
                                         ensure_sidebar_visible(&mut state, visible_height);
                                     }
-                                    // Compute max_scroll for the just-switched file
-                                    // before pinning scroll, so we don't overscroll
-                                    // past the last visible row.
-                                    state.ensure_cache();
-                                    let sbs_len = state.side_by_side_ref().len();
-                                    let vh = terminal.size()?.height.saturating_sub(5) as usize;
-                                    let max_scroll = sbs_len.saturating_sub(vh) as u16;
-                                    state.scroll = (sbs_line_index as u16).min(max_scroll);
+                                    state.viewport.top = sbs_line_index;
+                                    state.viewport.place_at(sbs_line_index);
                                     active_modal = None;
                                 }
-                                ModalResult::Dismissed | ModalResult::Selected(_, _) => {
+                                ModalResult::Dismissed => {
                                     active_modal = None;
                                 }
                             }
@@ -884,6 +925,9 @@ fn run_app_internal(
 
                     match mouse.kind {
                         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                            if state.pending_key == PendingKey::Window {
+                                state.pending_key = PendingKey::None;
+                            }
                             // Inline annotation editor: click-outside saves (or cancels if empty).
                             // Click-inside is ignored (textarea cursor placement could be wired later).
                             if annotation_editor.is_some() {
@@ -909,7 +953,7 @@ fn run_app_internal(
                                             } else {
                                                 state.add_annotation(
                                                     editor.filename.clone(),
-                                                    editor.target.clone(),
+                                                    editor.target,
                                                     content,
                                                     editor.created_at(),
                                                 );
@@ -935,11 +979,9 @@ fn run_app_internal(
                                 });
                             if let Some(id) = hit_annotation {
                                 if let Some(ann) = state.get_annotation_by_id(id) {
-                                    let new_editor = AnnotationEditor::new(
-                                        ann.filename.clone(),
-                                        ann.target.clone(),
-                                    )
-                                    .with_existing(ann.id, &ann.content, ann.created_at);
+                                    let new_editor =
+                                        AnnotationEditor::new(ann.filename.clone(), ann.target)
+                                            .with_existing(ann.id, &ann.content, ann.created_at);
                                     annotation_editor = Some(new_editor);
                                 }
                                 continue;
@@ -1025,7 +1067,7 @@ fn run_app_internal(
                                     if mouse.row >= content_start_y {
                                         let rel_y = (mouse.row - content_start_y) as usize;
 
-                                        // Skip clicks on context lines or file annotation rows
+                                        // Skip clicks on sticky context lines
                                         if rel_y < state.content_row_offset {
                                             continue;
                                         }
@@ -1036,7 +1078,7 @@ fn run_app_internal(
                                                 Some(y) => y,
                                                 None => continue, // Clicked inside an annotation overlay
                                             };
-                                        let line = state.scroll as usize + adjusted_y;
+                                        let line = state.viewport.top + adjusted_y;
                                         let sbs_len = state.side_by_side_ref().len();
                                         if line >= sbs_len {
                                             continue;
@@ -1062,6 +1104,7 @@ fn run_app_internal(
                                             SelectionMode::Character
                                         };
                                         let pos = CursorPosition { line, column };
+                                        state.viewport.place_at(line);
                                         state.start_selection(panel, pos, mode);
                                     }
                                 }
@@ -1084,13 +1127,13 @@ fn run_app_internal(
                                         );
 
                                         let rel_y = (mouse.row - content_start_y) as usize;
-                                        // Account for context lines and file annotations
+                                        // Account for sticky context lines
                                         let content_y =
                                             rel_y.saturating_sub(state.content_row_offset);
                                         // Adjust for inline annotation overlay gaps (clamped for drag)
                                         let adjusted_y =
                                             state.adjust_for_overlay_gaps_clamped(content_y);
-                                        let line = state.scroll as usize + adjusted_y;
+                                        let line = state.viewport.top + adjusted_y;
                                         // Clamp to valid side_by_side range
                                         let sbs_len = state.side_by_side_ref().len();
                                         let line = line.min(sbs_len.saturating_sub(1));
@@ -1168,13 +1211,7 @@ fn run_app_internal(
                                         .saturating_sub((-scroll_delta) as usize);
                                 }
                             } else if in_diff {
-                                if scroll_delta > 0 {
-                                    state.scroll =
-                                        (state.scroll + scroll_delta as u16).min(max_scroll as u16);
-                                } else {
-                                    state.scroll =
-                                        state.scroll.saturating_sub((-scroll_delta) as u16);
-                                }
+                                state.viewport.scroll_by(scroll_delta as isize, total_lines);
                             }
                         }
                         MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
@@ -1239,10 +1276,10 @@ fn run_app_internal(
                     }
                 }
                 Event::Key(key) if key.kind == KeyEventKind::Press && active_modal.is_none() => {
-                    if key.code != KeyCode::Char('g') {
-                        state.pending_key = PendingKey::None;
-                    }
                     state.show_selection_tooltip = false;
+                    if handle_navigation_chord(&mut state, key, visible_height) {
+                        continue;
+                    }
                     match key.code {
                         KeyCode::Esc | KeyCode::Char('c')
                             if (key.code == KeyCode::Esc
@@ -1260,7 +1297,11 @@ fn run_app_internal(
                             state.search_state.clear();
                             state.mark_search_dirty();
                         }
-                        KeyCode::Char('q') | KeyCode::Esc => break 'main,
+                        KeyCode::Char('q') => {
+                            print_annotations_on_exit = !state.annotations.is_empty();
+                            break 'main;
+                        }
+                        KeyCode::Esc => break 'main,
                         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             break 'main
                         }
@@ -1343,12 +1384,14 @@ fn run_app_internal(
                             }
                         }
                         KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            let half_screen = (visible_height / 2) as u16;
-                            state.scroll = (state.scroll + half_screen).min(max_scroll as u16);
+                            state
+                                .viewport
+                                .scroll_by((visible_height / 2) as isize, total_lines);
                         }
                         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            let half_screen = (visible_height / 2) as u16;
-                            state.scroll = state.scroll.saturating_sub(half_screen);
+                            state
+                                .viewport
+                                .scroll_by(-((visible_height / 2) as isize), total_lines);
                         }
                         KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             if !state.file_diffs.is_empty() {
@@ -1406,12 +1449,7 @@ fn run_app_internal(
                                 && state.focused_panel == FocusedPanel::DiffView =>
                         {
                             if let Some(line) = state.search_state.find_next() {
-                                state.scroll = adjust_scroll_to_line(
-                                    line,
-                                    state.scroll,
-                                    visible_height,
-                                    max_scroll,
-                                );
+                                state.viewport.move_to(line);
                             }
                         }
                         KeyCode::Up
@@ -1419,12 +1457,7 @@ fn run_app_internal(
                                 && state.focused_panel == FocusedPanel::DiffView =>
                         {
                             if let Some(line) = state.search_state.find_prev() {
-                                state.scroll = adjust_scroll_to_line(
-                                    line,
-                                    state.scroll,
-                                    visible_height,
-                                    max_scroll,
-                                );
+                                state.viewport.move_to(line);
                             }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
@@ -1436,7 +1469,7 @@ fn run_app_internal(
                                     terminal.size()?.height.saturating_sub(5) as usize;
                                 ensure_sidebar_visible(&mut state, visible_height);
                             } else {
-                                state.scroll = (state.scroll + 1).min(max_scroll as u16);
+                                state.move_cursor(1);
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
@@ -1449,7 +1482,7 @@ fn run_app_internal(
                                     terminal.size()?.height.saturating_sub(5) as usize;
                                 ensure_sidebar_visible(&mut state, visible_height);
                             } else {
-                                state.scroll = state.scroll.saturating_sub(1);
+                                state.move_cursor(-1);
                             }
                         }
                         KeyCode::Char('w') => {
@@ -1665,186 +1698,20 @@ fn run_app_internal(
                             }
                         }
                         KeyCode::PageDown => {
-                            state.scroll = (state.scroll + 20).min(max_scroll as u16);
+                            state.viewport.scroll_by(20, total_lines);
                         }
                         KeyCode::PageUp => {
-                            state.scroll = state.scroll.saturating_sub(20);
+                            state.viewport.scroll_by(-20, total_lines);
                         }
-                        KeyCode::Char('}') => {
-                            if !state.file_diffs.is_empty() {
-                                state.clear_selection(); // Clear selection on hunk navigation
-                                let hunks = state.get_hunks().to_vec();
-                                let current_hunk = state.focused_hunk.unwrap_or(0);
-                                let next_hunk = if state.focused_hunk.is_none() {
-                                    hunks
-                                        .iter()
-                                        .position(|&h| h > state.scroll as usize + 5)
-                                        .unwrap_or(0)
-                                } else {
-                                    (current_hunk + 1).min(hunks.len().saturating_sub(1))
-                                };
-                                if !hunks.is_empty() {
-                                    state.focused_hunk = Some(next_hunk);
-                                    state.scroll = adjust_scroll_for_hunk(
-                                        hunks[next_hunk],
-                                        state.scroll,
-                                        visible_height,
-                                        max_scroll,
-                                    );
-                                }
-                            }
-                        }
-                        KeyCode::Char('{') => {
-                            if !state.file_diffs.is_empty() {
-                                state.clear_selection(); // Clear selection on hunk navigation
-                                let hunks = state.get_hunks().to_vec();
-                                let current_hunk = state.focused_hunk.unwrap_or(hunks.len());
-                                let prev_hunk = if state.focused_hunk.is_none() {
-                                    hunks
-                                        .iter()
-                                        .rposition(|&h| (h as u16) < state.scroll.saturating_sub(5))
-                                        .unwrap_or(hunks.len().saturating_sub(1))
-                                } else {
-                                    current_hunk.saturating_sub(1)
-                                };
-                                if !hunks.is_empty() {
-                                    state.focused_hunk = Some(prev_hunk);
-                                    state.scroll = adjust_scroll_for_hunk(
-                                        hunks[prev_hunk],
-                                        state.scroll,
-                                        visible_height,
-                                        max_scroll,
-                                    );
-                                }
-                            }
-                        }
-                        KeyCode::Char('m') => {
-                            if state.focused_panel == FocusedPanel::DiffView
-                                && !state.file_diffs.is_empty()
-                            {
-                                let hunks = state.get_hunks().to_vec();
-                                if let Some(hunk_idx) = state.focused_hunk {
-                                    if hunk_idx < hunks.len() {
-                                        let filename =
-                                            state.file_diffs[state.current_file].filename.clone();
-                                        let entry = state.viewed_hunks.entry(filename).or_default();
-                                        let was_viewed = entry.contains(&hunk_idx);
-                                        if was_viewed {
-                                            entry.remove(&hunk_idx);
-                                        } else {
-                                            entry.insert(hunk_idx);
-                                        }
-
-                                        // On mark-viewed (not unmark), advance to next hunk.
-                                        if !was_viewed && hunk_idx + 1 < hunks.len() {
-                                            let next = hunk_idx + 1;
-                                            state.focused_hunk = Some(next);
-                                            state.scroll = adjust_scroll_for_hunk(
-                                                hunks[next],
-                                                state.scroll,
-                                                visible_height,
-                                                max_scroll,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
+                        KeyCode::Char(c @ ('m' | 'n')) if key.modifiers.is_empty() => {
+                            state.move_hunk(c == 'm');
                         }
                         KeyCode::Char('i') => {
-                            if !state.file_diffs.is_empty() {
-                                let file_index = state.current_file;
-                                let diff = &state.file_diffs[file_index];
-                                let filename = diff.filename.clone();
-
-                                if state.selection.is_active()
-                                    && !matches!(state.selection.mode, SelectionMode::None)
-                                {
-                                    // Tier 1: Active selection (line or character) → line-range annotation
-                                    // Both line-mode and character-mode selections create full-line annotations
-                                    let panel = state.selection.panel;
-                                    let sel_start =
-                                        state.selection.anchor.line.min(state.selection.head.line);
-                                    let sel_end =
-                                        state.selection.anchor.line.max(state.selection.head.line);
-
-                                    state.ensure_cache();
-                                    let sbs = state.side_by_side_ref();
-
-                                    // Resolve side_by_side indices to file line numbers
-                                    let mut start_line: Option<usize> = None;
-                                    let mut end_line: Option<usize> = None;
-                                    for idx in sel_start..=sel_end {
-                                        if let Some(dl) = sbs.get(idx) {
-                                            if let Some(n) = dl.line_number(panel) {
-                                                if start_line.is_none() {
-                                                    start_line = Some(n);
-                                                }
-                                                end_line = Some(n);
-                                            }
-                                        }
-                                    }
-
-                                    if let (Some(start), Some(end)) = (start_line, end_line) {
-                                        let target = super::state::AnnotationTarget::LineRange {
-                                            panel,
-                                            start_line: start,
-                                            end_line: end,
-                                        };
-                                        let editor = AnnotationEditor::new(filename, target);
-                                        annotation_editor = Some(editor);
-                                    }
-                                    state.clear_selection();
-                                } else if let Some(hunk_index) = state.focused_hunk {
-                                    // Tier 2: Focused hunk → line-range annotation for the hunk
-                                    let is_deleted =
-                                        !diff.old_content.is_empty() && diff.new_content.is_empty();
-                                    let hunk_panel = if is_deleted {
-                                        DiffPanelFocus::Old
-                                    } else {
-                                        DiffPanelFocus::New
-                                    };
-
-                                    state.ensure_cache();
-                                    let sbs = state.side_by_side_ref();
-                                    let hunks = state.hunks_ref();
-                                    let hunk_start = hunks.get(hunk_index).copied().unwrap_or(0);
-                                    let next_hunk_start =
-                                        hunks.get(hunk_index + 1).copied().unwrap_or(sbs.len());
-
-                                    let mut actual_hunk_end = hunk_start;
-                                    for i in hunk_start..next_hunk_start {
-                                        if let Some(dl) = sbs.get(i) {
-                                            if !matches!(dl.change_type, ChangeType::Equal) {
-                                                actual_hunk_end = i;
-                                            }
-                                        }
-                                    }
-
-                                    let line_num = |dl: &super::types::DiffLine| {
-                                        dl.line_number(hunk_panel)
-                                            .or_else(|| dl.line_number(DiffPanelFocus::Old))
-                                    };
-
-                                    let start_line =
-                                        sbs.get(hunk_start).and_then(line_num).unwrap_or(1);
-                                    let end_line = sbs
-                                        .get(actual_hunk_end)
-                                        .and_then(line_num)
-                                        .unwrap_or(start_line);
-
-                                    let target = super::state::AnnotationTarget::LineRange {
-                                        panel: hunk_panel,
-                                        start_line,
-                                        end_line,
-                                    };
-                                    let editor = AnnotationEditor::new(filename, target);
-                                    annotation_editor = Some(editor);
-                                } else {
-                                    // Tier 3: No selection, no hunk → file-level annotation
-                                    let target = super::state::AnnotationTarget::File;
-                                    let editor = AnnotationEditor::new(filename, target);
-                                    annotation_editor = Some(editor);
-                                }
+                            if let Some(target) = state.annotation_target() {
+                                state.clear_selection();
+                                let filename =
+                                    state.file_diffs[state.current_file].filename.clone();
+                                annotation_editor = Some(AnnotationEditor::new(filename, target));
                             }
                         }
                         KeyCode::Char('I') => {
@@ -1867,16 +1734,14 @@ fn run_app_internal(
                             state.needs_reload = true;
                         }
                         KeyCode::Char('s') => {
-                            if !state.annotations.is_empty() {
-                                let n = state.annotations.len();
-                                let noun = if n == 1 { "annotation" } else { "annotations" };
-                                let msg = format!(
-                                    "Exit lumen and write {} {} to stdout?\n\n\
-                                     Use this to pipe feedback back to a coding agent.",
-                                    n, noun,
-                                );
-                                active_modal = Some(Modal::confirm("Send annotations", msg));
-                            }
+                            queued_at = None;
+                            active_modal = Some(if state.annotations.is_empty() {
+                                Modal::info("OpenCode", "No annotations to send.")
+                            } else {
+                                Modal::opencode_request("Loading project sessions…", || {
+                                    opencode::list_sessions().map(OpenCodeUpdate::Sessions)
+                                })
+                            });
                         }
                         KeyCode::Char('y') => {
                             if !state.file_diffs.is_empty() {
@@ -1976,16 +1841,8 @@ fn run_app_internal(
                                 }
                             }
                         }
-                        KeyCode::Char('g') => {
-                            if state.pending_key == PendingKey::G {
-                                state.scroll = 0;
-                                state.pending_key = PendingKey::None;
-                            } else {
-                                state.pending_key = PendingKey::G;
-                            }
-                        }
                         KeyCode::Char('G') => {
-                            state.scroll = max_scroll as u16;
+                            state.viewport.move_to(total_lines.saturating_sub(1));
                         }
                         KeyCode::Char('/') => {
                             // In-file incremental search (existing behavior).
@@ -2000,24 +1857,9 @@ fn run_app_internal(
                             );
                             active_modal = Some(Modal::global_search("Search", gs));
                         }
-                        KeyCode::Char('n') if state.search_state.has_query() => {
-                            if let Some(line) = state.search_state.find_next() {
-                                state.scroll = adjust_scroll_to_line(
-                                    line,
-                                    state.scroll,
-                                    visible_height,
-                                    max_scroll,
-                                );
-                            }
-                        }
                         KeyCode::Char('N') if state.search_state.has_query() => {
                             if let Some(line) = state.search_state.find_prev() {
-                                state.scroll = adjust_scroll_to_line(
-                                    line,
-                                    state.scroll,
-                                    visible_height,
-                                    max_scroll,
-                                );
+                                state.viewport.move_to(line);
                             }
                         }
                         KeyCode::Char('?') => {
@@ -2028,15 +1870,19 @@ fn run_app_internal(
                                         title: "Global",
                                         bindings: vec![
                                             KeyBind {
-                                                key: "q / esc",
-                                                description: "Quit",
+                                                key: "q",
+                                                description: "Quit and print annotations, if any",
+                                            },
+                                            KeyBind {
+                                                key: "esc",
+                                                description: "Clear selection / search, or quit without output",
                                             },
                                             KeyBind {
                                                 key: "tab",
                                                 description: "Toggle sidebar",
                                             },
                                             KeyBind {
-                                                key: "1 / 2",
+                                                key: "1/2 or ctrl+w h/l",
                                                 description: "Focus sidebar / diff",
                                             },
                                             KeyBind {
@@ -2104,7 +1950,7 @@ fn run_app_internal(
                                         bindings: vec![
                                             KeyBind {
                                                 key: "j/k or up/down",
-                                                description: "Scroll vertically",
+                                                description: "Move the reading cursor",
                                             },
                                             KeyBind {
                                                 key: "h/l or left/right",
@@ -2119,8 +1965,8 @@ fn run_app_internal(
                                                 description: "Scroll to top / bottom",
                                             },
                                             KeyBind {
-                                                key: "{ / }",
-                                                description: "Focus prev / next hunk",
+                                                key: "m / n",
+                                                description: "Focus next / previous hunk",
                                             },
                                             KeyBind {
                                                 key: "pageup / pagedown",
@@ -2129,10 +1975,6 @@ fn run_app_internal(
                                             KeyBind {
                                                 key: "space",
                                                 description: "Mark viewed & next file",
-                                            },
-                                            KeyBind {
-                                                key: "m",
-                                                description: "Mark hunk viewed & next hunk",
                                             },
                                             KeyBind {
                                                 key: "]",
@@ -2160,7 +2002,7 @@ fn run_app_internal(
                                                 description: "Global fuzzy search (all files, with preview)",
                                             },
                                             KeyBind {
-                                                key: "n or down",
+                                                key: "down",
                                                 description: "Next match (in-file)",
                                             },
                                             KeyBind {
@@ -2182,7 +2024,7 @@ fn run_app_internal(
                                             },
                                             KeyBind {
                                                 key: "i",
-                                                description: "Annotate selection / hunk / file",
+                                                description: "Annotate the focused hunk",
                                             },
                                             KeyBind {
                                                 key: "I",
@@ -2190,7 +2032,7 @@ fn run_app_internal(
                                             },
                                             KeyBind {
                                                 key: "s",
-                                                description: "Exit & send annotations to stdout",
+                                                description: "Send all annotations to an OpenCode session",
                                             },
                                         ],
                                     },
@@ -2213,7 +2055,7 @@ fn run_app_internal(
     )?;
     disable_raw_mode()?;
 
-    if send_annotations_on_exit {
+    if print_annotations_on_exit {
         let formatted = state.format_annotations_for_export();
         let stdout = io::stdout();
         let mut handle = stdout.lock();
@@ -2248,4 +2090,46 @@ fn generate_file_anchor(filename: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(filename.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_chords_preserve_tree_cursor_and_open_diff() {
+        let files = ["a.txt", "b.txt"].map(|name| FileDiff {
+            filename: name.into(),
+            old_content: "before\nsame\nold\n".into(),
+            new_content: "after\nsame\nnew\n".into(),
+            status: FileStatus::Modified,
+            is_binary: false,
+        });
+        let comparison = DiffComparison {
+            base: "HEAD".into(),
+            target: "working tree".into(),
+        };
+        let mut state = AppState::new((files.into(), comparison), Some("a.txt"));
+        state.show_sidebar = false;
+        state.sidebar_selected = 1;
+        state.viewport.top = 1;
+        state.viewport.cursor = 2;
+        state.focused_hunk = Some(1);
+
+        let prefix = event::KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        let plain = |c| event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        for (key, panel) in [('h', FocusedPanel::Sidebar), ('l', FocusedPanel::DiffView)] {
+            assert!(handle_navigation_chord(&mut state, prefix, 10));
+            assert!(handle_navigation_chord(&mut state, plain(key), 10));
+            assert!(state.show_sidebar && state.focused_panel == panel);
+            assert_eq!((state.current_file, state.sidebar_selected), (0, 1));
+            assert_eq!((state.viewport.top, state.viewport.cursor), (1, 2));
+            assert_eq!(state.focused_hunk, Some(1));
+        }
+        assert!(handle_navigation_chord(&mut state, prefix, 10));
+        let esc = event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(handle_navigation_chord(&mut state, esc, 10));
+        assert!(!handle_navigation_chord(&mut state, plain('h'), 10));
+        assert!(!handle_navigation_chord(&mut state, plain('w'), 10));
+    }
 }

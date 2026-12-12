@@ -7,7 +7,7 @@ use std::thread;
 
 use spinoff::{spinners, Color, Spinner};
 
-use super::types::{is_binary_content, FileDiff, FileStatus};
+use super::types::{compact_commit_id, is_binary_content, DiffComparison, FileDiff, FileStatus};
 use super::{DiffOptions, PrInfo};
 use crate::commit_reference::CommitReference;
 use crate::vcs::VcsBackend;
@@ -26,128 +26,196 @@ pub fn get_current_branch(backend: &dyn VcsBackend) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Resolved references for diff comparison
-pub enum DiffRefs {
-    /// Uncommitted changes (working tree vs HEAD)
-    WorkingTree,
-    /// Single commit (SHA vs SHA^)
-    Single(String),
-    /// Range between two refs
-    Range { from: String, to: String },
-    /// Range from a ref to the working tree (range + uncommitted changes).
-    RangeToWorkingTree { from: String },
+struct DiffRevision {
+    reference: String,
+    label: String,
+}
+
+impl DiffRevision {
+    fn at_commit(commit_id: String, backend: &dyn VcsBackend) -> Self {
+        let short = compact_commit_id(&commit_id);
+        // A location must remain usable even if several objects share a short ID.
+        let label = if short != commit_id
+            && backend.resolve_ref(&short).is_ok_and(|resolved| resolved == commit_id)
+        {
+            short
+        } else {
+            commit_id.clone()
+        };
+        Self { reference: commit_id, label }
+    }
+
+    fn resolve(reference: &str, backend: &dyn VcsBackend) -> Self {
+        match backend.resolve_ref(reference) {
+            Ok(commit_id) => Self::at_commit(commit_id, backend),
+            Err(_) => Self {
+                reference: reference.to_string(),
+                label: reference.to_string(),
+            },
+        }
+    }
+
+    fn parent_of(commit: &Self, backend: &dyn VcsBackend) -> Self {
+        match backend.get_parent_ref_or_empty(&commit.reference) {
+            Ok(reference)
+                if reference.is_empty()
+                    || (backend.name() == "git"
+                        && reference == "4b825dc642cb6eb9a060e54bf8d69288fbee4904") =>
+            {
+                Self {
+                    reference: String::new(),
+                    label: "empty tree".to_string(),
+                }
+            }
+            Ok(reference) => Self::resolve(&reference, backend),
+            Err(_) => Self {
+                reference: String::new(),
+                label: format!("parent of {}", commit.label),
+            },
+        }
+    }
+}
+
+enum DiffRefs {
+    WorkingTree {
+        base: DiffRevision,
+    },
+    Single {
+        base: DiffRevision,
+        target: DiffRevision,
+    },
+    Range {
+        base: DiffRevision,
+        target: DiffRevision,
+    },
+    RangeToWorkingTree {
+        base: DiffRevision,
+        parent: DiffRevision,
+    },
 }
 
 impl DiffRefs {
-    pub fn from_options(options: &DiffOptions, backend: &dyn VcsBackend) -> Self {
+    fn single(commit_id: &str, backend: &dyn VcsBackend) -> Self {
+        let target = DiffRevision::resolve(commit_id, backend);
+        let base = DiffRevision::parent_of(&target, backend);
+        Self::Single { base, target }
+    }
+
+    fn from_options(options: &DiffOptions, backend: &dyn VcsBackend) -> Self {
         match &options.reference {
-            None => DiffRefs::WorkingTree,
-            Some(CommitReference::Single(sha)) => DiffRefs::Single(sha.clone()),
-            Some(CommitReference::Range { from, to }) => DiffRefs::Range {
-                from: from.clone(),
-                to: to.clone(),
+            None => Self::WorkingTree {
+                base: DiffRevision::resolve(backend.working_copy_parent_ref(), backend),
+            },
+            Some(CommitReference::Single(sha)) => Self::single(sha, backend),
+            Some(CommitReference::Range { from, to }) => Self::Range {
+                base: DiffRevision::resolve(from, backend),
+                target: DiffRevision::resolve(to, backend),
             },
             Some(CommitReference::TripleDots { from, to }) => {
-                // Get merge-base for triple dots
-                let merge_base = backend.get_merge_base(from, to).unwrap_or_else(|e| {
-                    eprintln!(
-                        "Warning: failed to find merge-base for {}...{}: {}. Using '{}' as base.",
-                        from, to, e, from
-                    );
-                    from.clone()
-                });
-                DiffRefs::Range {
-                    from: merge_base,
-                    to: to.clone(),
-                }
+                let base = DiffRevision::resolve(from, backend);
+                let target = DiffRevision::resolve(to, backend);
+                let base = match backend.get_merge_base(&base.reference, &target.reference) {
+                    Ok(commit_id) => DiffRevision::at_commit(commit_id, backend),
+                    Err(e) => {
+                        eprintln!(
+                            "Warning: failed to find merge-base for {}...{}: {}. Using '{}' as base.",
+                            from, to, e, from
+                        );
+                        base
+                    }
+                };
+                Self::Range { base, target }
             }
-            Some(CommitReference::RangeToWorkingTree { from }) => {
-                DiffRefs::RangeToWorkingTree { from: from.clone() }
+            Some(CommitReference::RangeToWorkingTree { from }) => Self::RangeToWorkingTree {
+                base: DiffRevision::resolve(from, backend),
+                parent: DiffRevision::resolve(backend.working_copy_parent_ref(), backend),
+            },
+        }
+    }
+
+    fn base(&self) -> &DiffRevision {
+        match self {
+            Self::WorkingTree { base }
+            | Self::Single { base, .. }
+            | Self::Range { base, .. }
+            | Self::RangeToWorkingTree { base, .. } => base,
+        }
+    }
+
+    fn target(&self) -> Option<&DiffRevision> {
+        match self {
+            Self::Single { target, .. } | Self::Range { target, .. } => Some(target),
+            Self::WorkingTree { .. } | Self::RangeToWorkingTree { .. } => None,
+        }
+    }
+
+    fn comparison(&self) -> DiffComparison {
+        DiffComparison {
+            base: self.base().label.clone(),
+            target: self
+                .target()
+                .map(|target| target.label.clone())
+                .unwrap_or_else(|| "working tree".to_string()),
+        }
+    }
+
+    fn changed_files(&self, backend: &dyn VcsBackend) -> Vec<String> {
+        match self {
+            Self::Single { target, .. } => backend
+                .get_changed_files(&target.reference)
+                .unwrap_or_default(),
+            Self::Range { base, target } => backend
+                .get_range_changed_files(&base.reference, &target.reference)
+                .unwrap_or_default(),
+            Self::WorkingTree { .. } => {
+                backend.get_working_tree_changed_files().unwrap_or_default()
+            }
+            Self::RangeToWorkingTree { base, parent } => {
+                let range_files = backend
+                    .get_range_changed_files(&base.reference, &parent.reference)
+                    .unwrap_or_default();
+                let wt_files = backend.get_working_tree_changed_files().unwrap_or_default();
+                let mut seen = std::collections::HashSet::new();
+                range_files
+                    .into_iter()
+                    .chain(wt_files)
+                    .filter(|file| seen.insert(file.clone()))
+                    .collect()
             }
         }
     }
 }
 
-/// Get the list of files changed
-pub fn get_changed_files(options: &DiffOptions, backend: &dyn VcsBackend) -> Vec<String> {
-    let refs = DiffRefs::from_options(options, backend);
-
-    let files: Vec<String> = match refs {
-        DiffRefs::Single(sha) => backend.get_changed_files(&sha).unwrap_or_default(),
-        DiffRefs::Range { from, to } => backend
-            .get_range_changed_files(&from, &to)
-            .unwrap_or_default(),
-        DiffRefs::WorkingTree => backend.get_working_tree_changed_files().unwrap_or_default(),
-        DiffRefs::RangeToWorkingTree { from } => {
-            // Union of files changed in `from..HEAD` and files changed in the working tree.
-            let head_ref = backend.working_copy_parent_ref();
-            let range_files = backend
-                .get_range_changed_files(&from, head_ref)
-                .unwrap_or_default();
-            let wt_files = backend.get_working_tree_changed_files().unwrap_or_default();
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut combined: Vec<String> = Vec::new();
-            for f in range_files.into_iter().chain(wt_files.into_iter()) {
-                if seen.insert(f.clone()) {
-                    combined.push(f);
-                }
-            }
-            combined
-        }
-    };
-
-    if let Some(ref filter) = options.file {
-        files.into_iter().filter(|f| filter.contains(f)).collect()
-    } else {
-        files
-    }
-}
-
-/// Get content of a file at the "old" side of the diff
-pub fn get_old_content(filename: &str, refs: &DiffRefs, backend: &dyn VcsBackend) -> String {
-    let ref_str = match refs {
-        DiffRefs::Single(sha) => {
-            // Use get_parent_ref_or_empty to handle root commits gracefully
-            backend.get_parent_ref_or_empty(sha).unwrap_or_default()
-        }
-        DiffRefs::Range { from, .. } => from.clone(),
-        DiffRefs::RangeToWorkingTree { from } => from.clone(),
-        DiffRefs::WorkingTree => backend.working_copy_parent_ref().to_string(),
-    };
-
-    // Empty ref means root commit with no parent - return empty content
-    if ref_str.is_empty() {
-        return String::new();
-    }
-
-    backend
-        .get_file_content_at_ref(&ref_str, Path::new(filename))
-        .unwrap_or_default()
-}
-
-/// Get content of a file at the "new" side of the diff
-pub fn get_new_content(filename: &str, refs: &DiffRefs, backend: &dyn VcsBackend) -> String {
-    match refs {
-        DiffRefs::Single(sha) => backend
-            .get_file_content_at_ref(sha, Path::new(filename))
-            .unwrap_or_default(),
-        DiffRefs::Range { to, .. } => backend
-            .get_file_content_at_ref(to, Path::new(filename))
-            .unwrap_or_default(),
-        DiffRefs::WorkingTree | DiffRefs::RangeToWorkingTree { .. } => {
-            // Read from working tree (actual filesystem)
-            fs::read_to_string(filename).unwrap_or_default()
-        }
-    }
-}
-
-pub fn load_file_diffs(options: &DiffOptions, backend: &dyn VcsBackend) -> Vec<FileDiff> {
-    let refs = DiffRefs::from_options(options, backend);
-    get_changed_files(options, backend)
+fn load_diffs(
+    refs: DiffRefs,
+    file_filter: &Option<Vec<String>>,
+    backend: &dyn VcsBackend,
+) -> (Vec<FileDiff>, DiffComparison) {
+    let comparison = refs.comparison();
+    let diffs = refs
+        .changed_files(backend)
         .into_iter()
+        .filter(|filename| {
+            file_filter
+                .as_ref()
+                .map(|filter| filter.contains(filename))
+                .unwrap_or(true)
+        })
         .map(|filename| {
-            let old_content = get_old_content(&filename, &refs, backend);
-            let new_content = get_new_content(&filename, &refs, backend);
+            let path = Path::new(&filename);
+            let old_content = if refs.base().reference.is_empty() {
+                String::new()
+            } else {
+                backend
+                    .get_file_content_at_ref(&refs.base().reference, path)
+                    .unwrap_or_default()
+            };
+            let new_content = match refs.target() {
+                Some(target) => backend
+                    .get_file_content_at_ref(&target.reference, path)
+                    .unwrap_or_default(),
+                None => fs::read_to_string(path).unwrap_or_default(),
+            };
             let status = if old_content.is_empty() && !new_content.is_empty() {
                 FileStatus::Added
             } else if !old_content.is_empty() && new_content.is_empty() {
@@ -165,7 +233,15 @@ pub fn load_file_diffs(options: &DiffOptions, backend: &dyn VcsBackend) -> Vec<F
                 is_binary,
             }
         })
-        .collect()
+        .collect();
+    (diffs, comparison)
+}
+
+pub fn load_file_diffs(
+    options: &DiffOptions,
+    backend: &dyn VcsBackend,
+) -> (Vec<FileDiff>, DiffComparison) {
+    load_diffs(DiffRefs::from_options(options, backend), &options.file, backend)
 }
 
 pub fn load_pr_file_diffs(pr_info: &PrInfo) -> Result<Vec<FileDiff>, String> {
@@ -220,15 +296,21 @@ pub fn load_pr_file_diffs(pr_info: &PrInfo) -> Result<Vec<FileDiff>, String> {
     let head_repo = pr_info
         .head_repo_owner
         .as_ref()
-        .map(|owner| format!("{}/{}", owner, pr_info.repo_name))
+        .map(|owner| {
+            format!(
+                "{}/{}",
+                owner,
+                pr_info.head_repo_name.as_deref().unwrap_or(&pr_info.repo_name)
+            )
+        })
         .unwrap_or_else(|| base_repo.clone());
 
     let contents = fetch_pr_file_contents_parallel(
         &changed_files,
         &base_repo,
-        &pr_info.base_ref,
+        &pr_info.base_ref_oid,
         &head_repo,
-        &pr_info.head_ref,
+        &pr_info.head_ref_oid,
         &mut spinner,
     );
 
@@ -439,59 +521,8 @@ pub fn load_single_commit_diffs(
     commit_id: &str,
     file_filter: &Option<Vec<String>>,
     backend: &dyn VcsBackend,
-) -> Vec<FileDiff> {
-    // Get the list of changed files for this commit
-    let files = backend.get_changed_files(commit_id).unwrap_or_default();
-
-    let files: Vec<String> = if let Some(ref filter) = file_filter {
-        files.into_iter().filter(|f| filter.contains(f)).collect()
-    } else {
-        files
-    };
-
-    // Get parent ref (handles root commits gracefully)
-    let parent_ref = backend
-        .get_parent_ref_or_empty(commit_id)
-        .unwrap_or_default();
-
-    files
-        .into_iter()
-        .map(|filename| {
-            let path = Path::new(&filename);
-
-            // Get old content (from parent commit)
-            let old_content = if parent_ref.is_empty() {
-                String::new()
-            } else {
-                backend
-                    .get_file_content_at_ref(&parent_ref, path)
-                    .unwrap_or_default()
-            };
-
-            // Get new content (from the commit itself)
-            let new_content = backend
-                .get_file_content_at_ref(commit_id, path)
-                .unwrap_or_default();
-
-            let status = if old_content.is_empty() && !new_content.is_empty() {
-                FileStatus::Added
-            } else if !old_content.is_empty() && new_content.is_empty() {
-                FileStatus::Deleted
-            } else {
-                FileStatus::Modified
-            };
-
-            let is_binary =
-                is_binary_content(&old_content) || is_binary_content(&new_content);
-            FileDiff {
-                filename,
-                old_content,
-                new_content,
-                status,
-                is_binary,
-            }
-        })
-        .collect()
+) -> (Vec<FileDiff>, DiffComparison) {
+    load_diffs(DiffRefs::single(commit_id, backend), file_filter, backend)
 }
 
 #[cfg(test)]
@@ -500,6 +531,100 @@ mod tests {
     use crate::vcs::test_utils::{git, make_temp_dir, RepoGuard};
     use crate::vcs::GitBackend;
     use std::fs;
+
+    #[test]
+    fn test_range_and_triple_dot_comparisons() {
+        let repo = RepoGuard::new();
+        let backend = GitBackend::from_cwd().expect("should open repo");
+        let initial_branch = backend.get_current_branch().unwrap().unwrap();
+        let merge_base = backend.resolve_ref("HEAD").unwrap();
+
+        git(&repo.dir, &["checkout", "-b", "feature"]);
+        fs::write(repo.dir.join("README.md"), "feature\n").unwrap();
+        git(&repo.dir, &["add", "."]);
+        git(&repo.dir, &["commit", "-m", "feature"]);
+        git(&repo.dir, &["checkout", &initial_branch]);
+        fs::write(repo.dir.join("README.md"), "base branch\n").unwrap();
+        git(&repo.dir, &["add", "."]);
+        git(&repo.dir, &["commit", "-m", "base branch"]);
+
+        let mut options = DiffOptions {
+            reference: Some(CommitReference::Range {
+                from: initial_branch.clone(),
+                to: "feature".to_string(),
+            }),
+            pr: None,
+            detect_pr: false,
+            file: None,
+            watch: false,
+            theme: None,
+            stacked: false,
+            focus: None,
+            origin: None,
+            wrap: false,
+        };
+        let (diffs, comparison) = load_file_diffs(&options, &backend);
+        assert_eq!(comparison.base, backend.resolve_ref("HEAD").unwrap()[..7]);
+        assert_eq!(comparison.target, backend.resolve_ref("feature").unwrap()[..7]);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].old_content, "base branch\n");
+        assert_eq!(diffs[0].new_content, "feature\n");
+
+        options.reference = Some(CommitReference::TripleDots {
+            from: initial_branch,
+            to: "feature".to_string(),
+        });
+        let (diffs, triple_comparison) = load_file_diffs(&options, &backend);
+        assert_eq!(triple_comparison.base, merge_base[..7]);
+        assert_eq!(triple_comparison.target, comparison.target);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].old_content, "hello\n");
+        assert_eq!(diffs[0].new_content, "feature\n");
+    }
+
+    #[test]
+    fn test_load_diffs_keeps_resolved_revisions_when_head_moves() {
+        let repo = RepoGuard::new();
+        fs::write(repo.dir.join("README.md"), "selected\n").unwrap();
+        fs::write(repo.dir.join("added.txt"), "selected addition\n").unwrap();
+        git(&repo.dir, &["add", "."]);
+        git(&repo.dir, &["commit", "-m", "selected"]);
+
+        let backend = GitBackend::from_cwd().expect("should open repo");
+        let target = backend.resolve_ref("HEAD").unwrap();
+        let base = backend.resolve_ref("HEAD^").unwrap();
+        let refs = DiffRefs::single("HEAD", &backend);
+
+        fs::write(repo.dir.join("README.md"), "later\n").unwrap();
+        fs::write(repo.dir.join("added.txt"), "later addition\n").unwrap();
+        git(&repo.dir, &["add", "."]);
+        git(&repo.dir, &["commit", "-m", "later"]);
+
+        let (diffs, comparison) = load_diffs(refs, &None, &backend);
+        assert_eq!(comparison.base, base[..7]);
+        assert_eq!(comparison.target, target[..7]);
+        assert_eq!(diffs.len(), 2);
+        let readme = diffs.iter().find(|diff| diff.filename == "README.md").unwrap();
+        assert_eq!(readme.old_content, "hello\n");
+        assert_eq!(readme.new_content, "selected\n");
+        let added = diffs.iter().find(|diff| diff.filename == "added.txt").unwrap();
+        assert_eq!(added.new_content, "selected addition\n");
+    }
+
+    #[test]
+    fn test_unresolved_revision_labels_are_not_shortened() {
+        let _repo = RepoGuard::new();
+        let backend = GitBackend::from_cwd().expect("should open repo");
+        for reference in [
+            "missing/long-revision-☃",
+            "1234567890123456789012345678901234567890",
+        ] {
+            let (diffs, comparison) = load_single_commit_diffs(reference, &None, &backend);
+            assert!(diffs.is_empty());
+            assert_eq!(comparison.target, reference);
+            assert_eq!(comparison.base, format!("parent of {}", reference));
+        }
+    }
 
     #[test]
     fn test_load_file_diffs_working_tree_untracked_in_new_dir() {
@@ -539,7 +664,9 @@ mod tests {
             wrap: false,
         };
 
-        let diffs = load_file_diffs(&options, &backend);
+        let (diffs, comparison) = load_file_diffs(&options, &backend);
+        assert_eq!(comparison.base, backend.resolve_ref("HEAD").unwrap()[..7]);
+        assert_eq!(comparison.target, "working tree");
         let filenames: Vec<&str> = diffs.iter().map(|d| d.filename.as_str()).collect();
 
         // Should have individual files from the untracked directory, not just "new_dir/"
@@ -611,7 +738,9 @@ mod tests {
             wrap: false,
         };
 
-        let diffs = load_file_diffs(&options, &backend);
+        let (diffs, comparison) = load_file_diffs(&options, &backend);
+        assert_eq!(comparison.base, backend.resolve_ref("HEAD~1").unwrap()[..7]);
+        assert_eq!(comparison.target, "working tree");
         let filenames: Vec<&str> = diffs.iter().map(|d| d.filename.as_str()).collect();
 
         // Should include both the committed file and the uncommitted/modified ones
@@ -651,7 +780,9 @@ mod tests {
         let backend = GitBackend::from_cwd().expect("should open repo");
 
         // HEAD is the initial commit with README.md added
-        let diffs = load_single_commit_diffs("HEAD", &None, &backend);
+        let (diffs, comparison) = load_single_commit_diffs("HEAD", &None, &backend);
+        assert_eq!(comparison.base, "empty tree");
+        assert_eq!(comparison.target, backend.resolve_ref("HEAD").unwrap()[..7]);
 
         assert_eq!(diffs.len(), 1, "should have 1 file diff");
         assert_eq!(diffs[0].filename, "README.md");
@@ -688,7 +819,9 @@ mod tests {
         std::env::set_current_dir(&dir).expect("set cwd");
 
         let backend = GitBackend::from_cwd().expect("should open repo");
-        let diffs = load_single_commit_diffs("HEAD", &None, &backend);
+        let (diffs, comparison) = load_single_commit_diffs("HEAD", &None, &backend);
+        assert_eq!(comparison.base, backend.resolve_ref("HEAD^").unwrap()[..7]);
+        assert_eq!(comparison.target, backend.resolve_ref("HEAD").unwrap()[..7]);
 
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].filename, "file.txt");
@@ -722,7 +855,7 @@ mod tests {
         std::env::set_current_dir(&dir).expect("set cwd");
 
         let backend = GitBackend::from_cwd().expect("should open repo");
-        let diffs = load_single_commit_diffs("HEAD", &None, &backend);
+        let (diffs, _) = load_single_commit_diffs("HEAD", &None, &backend);
 
         assert_eq!(diffs.len(), 3, "should have 3 file diffs");
 
@@ -756,7 +889,7 @@ mod tests {
 
         let backend = GitBackend::from_cwd().expect("should open repo");
         let filter = Some(vec!["wanted.txt".to_string()]);
-        let diffs = load_single_commit_diffs("HEAD", &filter, &backend);
+        let (diffs, _) = load_single_commit_diffs("HEAD", &filter, &backend);
 
         assert_eq!(diffs.len(), 1, "filter should limit to 1 file");
         assert_eq!(diffs[0].filename, "wanted.txt");
@@ -806,12 +939,17 @@ mod tests {
         assert_eq!(commits[1].summary, "commit B");
 
         // Load diffs for each commit (as stacked diff would do)
-        let diffs_a = load_single_commit_diffs(&commits[0].commit_id, &None, &backend);
+        let (diffs_a, comparison_a) =
+            load_single_commit_diffs(&commits[0].commit_id, &None, &backend);
+        assert_eq!(comparison_a.target, commits[0].commit_id[..7]);
         assert_eq!(diffs_a.len(), 1);
         assert_eq!(diffs_a[0].filename, "a.txt");
         assert_eq!(diffs_a[0].new_content, "commit A\n");
 
-        let diffs_b = load_single_commit_diffs(&commits[1].commit_id, &None, &backend);
+        let (diffs_b, comparison_b) =
+            load_single_commit_diffs(&commits[1].commit_id, &None, &backend);
+        assert_eq!(comparison_b.target, commits[1].commit_id[..7]);
+        assert_eq!(comparison_b.base, comparison_a.target);
         assert_eq!(diffs_b.len(), 1);
         assert_eq!(diffs_b[0].filename, "b.txt");
         assert_eq!(diffs_b[0].new_content, "commit B\n");

@@ -1888,12 +1888,18 @@ mod tests {
         );
 
         // Load diffs for each commit using VcsBackend
-        let diffs_b = load_single_commit_diffs(&commits[0].commit_id, &None, &backend);
+        let (diffs_b, comparison_b) =
+            load_single_commit_diffs(&commits[0].commit_id, &None, &backend);
+        assert_eq!(comparison_b.base, backend.resolve_ref("@--").unwrap()[..7]);
+        assert_eq!(comparison_b.target, commits[0].commit_id[..7]);
         assert_eq!(diffs_b.len(), 1);
         assert_eq!(diffs_b[0].filename, "b.txt");
         assert_eq!(diffs_b[0].new_content, "commit B content\n");
 
-        let diffs_c = load_single_commit_diffs(&commits[1].commit_id, &None, &backend);
+        let (diffs_c, comparison_c) =
+            load_single_commit_diffs(&commits[1].commit_id, &None, &backend);
+        assert_eq!(comparison_c.base, comparison_b.target);
+        assert_eq!(comparison_c.target, commits[1].commit_id[..7]);
         assert_eq!(diffs_c.len(), 1);
         assert_eq!(diffs_c[0].filename, "c.txt");
         assert_eq!(diffs_c[0].new_content, "commit C content\n");
