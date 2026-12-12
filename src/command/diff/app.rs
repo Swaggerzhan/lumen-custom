@@ -42,7 +42,7 @@ use super::git::{
 };
 use super::highlight;
 use super::opencode;
-use super::render::modal::OpenCodeUpdate;
+use super::render::modal::{OpenCodeTask, OpenCodeUpdate};
 use super::render::{
     render_diff, render_empty_state, truncate_path, FilePickerItem, KeyBind, KeyBindSection, Modal,
     ModalContent, ModalFileStatus, ModalResult,
@@ -351,15 +351,41 @@ fn sync_viewed_files_from_github(pr_info: &PrInfo, state: &mut AppState) {
     }
 }
 
-fn render_overlay(frame: &mut Frame, modal: Option<&Modal>, queued_at: Option<Instant>) {
+fn pick_session(pending_review: Option<String>) -> Modal {
+    Modal::opencode_request(OpenCodeTask::LoadSessions, move || {
+        Ok(OpenCodeUpdate::Sessions {
+            sessions: opencode::list_sessions()?,
+            pending_review,
+        })
+    })
+}
+
+fn send_review(session: Option<&opencode::Session>, text: String) -> Modal {
+    let Some(session) = session else {
+        return pick_session(Some(text));
+    };
+    let id = session.id.clone();
+    Modal::opencode_request(OpenCodeTask::Send, move || {
+        opencode::send_annotations(&id, &text)?;
+        Ok(OpenCodeUpdate::Queued)
+    })
+}
+
+fn render_overlay(
+    frame: &mut Frame,
+    modal: Option<&Modal>,
+    session: Option<&opencode::Session>,
+    queued_at: Option<Instant>,
+) {
     if let Some(modal) = modal {
         modal.render(frame);
     } else if queued_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
         let area = frame.area();
         let footer = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
         let t = theme::get();
+        let label = session.map(opencode::Session::label).unwrap_or_default();
         frame.render_widget(
-            ratatui::widgets::Paragraph::new(" Annotations queued in OpenCode ")
+            ratatui::widgets::Paragraph::new(format!(" Review queued in OpenCode {label} "))
                 .style(Style::default().fg(t.ui.text_primary).bg(t.ui.bg)),
             footer,
         );
@@ -446,17 +472,23 @@ fn run_app_internal(
     let mut pending_watch_event: Option<WatchEvent> = None;
     let mut pending_events: VecDeque<Event> = VecDeque::new();
     let mut print_annotations_on_exit = false;
+    let mut session = None;
     let mut queued_at = None;
 
     'main: loop {
         if let Some(result) = active_modal.as_ref().and_then(Modal::opencode_result) {
             active_modal = match result {
-                Ok(OpenCodeUpdate::Sessions(sessions)) if sessions.is_empty() => Some(Modal::info(
-                    "OpenCode",
-                    "No sessions found for this project.",
-                )),
-                Ok(OpenCodeUpdate::Sessions(sessions)) => Some(Modal::opencode_sessions(sessions)),
+                Ok(OpenCodeUpdate::Sessions {
+                    sessions,
+                    pending_review,
+                }) => Some(if sessions.is_empty() {
+                    Modal::info("OpenCode", "No sessions found for this project.")
+                } else {
+                    Modal::opencode_sessions(sessions, session.as_ref(), pending_review)
+                }),
                 Ok(OpenCodeUpdate::Queued) => {
+                    // Keep an immediate draft open through selection and any errors.
+                    annotation_editor = None;
                     queued_at = Some(Instant::now());
                     None
                 }
@@ -514,8 +546,8 @@ fn run_app_internal(
 
         if state.file_diffs.is_empty() {
             terminal.draw(|frame| {
-                render_empty_state(frame, state.watching);
-                render_overlay(frame, active_modal.as_ref(), queued_at);
+                render_empty_state(frame, state.watching, session.as_ref());
+                render_overlay(frame, active_modal.as_ref(), session.as_ref(), queued_at);
             })?;
         } else {
             // Use cached side_by_side (avoids recomputing diff every frame during drag etc.)
@@ -578,6 +610,7 @@ fn run_app_internal(
                     state.total_added,
                     state.total_removed,
                     annotation_editor.as_ref(),
+                    session.as_ref(),
                 );
                 row_offset.set(offset);
                 *rects_cell.borrow_mut() = rects;
@@ -663,7 +696,7 @@ fn run_app_internal(
                 *gaps_cell.borrow_mut() = gaps;
                 // Editor is rendered inline by render_diff above; only the modal
                 // (annotations list, file picker, etc.) sits on top of everything.
-                render_overlay(frame, active_modal.as_ref(), queued_at);
+                render_overlay(frame, active_modal.as_ref(), session.as_ref(), queued_at);
             })?;
             state.viewport = viewport;
             state.content_row_offset = row_offset.get();
@@ -736,6 +769,14 @@ fn run_app_internal(
                     if let Some(editor) = annotation_editor.as_mut() {
                         match editor.handle_input(key) {
                             AnnotationEditorResult::Continue => {}
+                            AnnotationEditorResult::Send => {
+                                let text = state.format_draft(
+                                    &editor.filename,
+                                    editor.target,
+                                    &editor.content(),
+                                );
+                                active_modal = Some(send_review(session.as_ref(), text));
+                            }
                             AnnotationEditorResult::Save => {
                                 let content = editor.content();
                                 if let Some(id) = editor.id {
@@ -854,15 +895,13 @@ fn run_app_internal(
                                         }
                                     }
                                 }
-                                ModalResult::SendToSession(id) => {
-                                    let text = state.format_annotations_for_export();
-                                    active_modal = Some(Modal::opencode_request(
-                                        "Sending annotations…",
-                                        move || {
-                                            opencode::send_annotations(&id, &text)?;
-                                            Ok(OpenCodeUpdate::Queued)
-                                        },
-                                    ));
+                                ModalResult::SessionSelected {
+                                    session: selected,
+                                    pending_review,
+                                } => {
+                                    session = Some(selected);
+                                    active_modal = pending_review
+                                        .map(|text| send_review(session.as_ref(), text));
                                 }
                                 ModalResult::JumpToLine {
                                     file_index,
@@ -928,9 +967,11 @@ fn run_app_internal(
                             if state.pending_key == PendingKey::Window {
                                 state.pending_key = PendingKey::None;
                             }
-                            // Inline annotation editor: click-outside saves (or cancels if empty).
-                            // Click-inside is ignored (textarea cursor placement could be wired later).
-                            if annotation_editor.is_some() {
+                            if let Some(editor) = annotation_editor.as_ref() {
+                                // Click-outside saves local notes, never an immediate draft.
+                                if editor.send_immediately {
+                                    continue;
+                                }
                                 let inside = state
                                     .editor_rect
                                     .map(|r| {
@@ -941,24 +982,19 @@ fn run_app_internal(
                                     })
                                     .unwrap_or(false);
                                 if !inside {
-                                    if let Some(editor) = annotation_editor.as_ref() {
-                                        if editor.is_empty() {
-                                            if let Some(id) = editor.id {
-                                                state.remove_annotation(id);
-                                            }
-                                        } else {
-                                            let content = editor.content();
-                                            if let Some(id) = editor.id {
-                                                state.update_annotation(id, content);
-                                            } else {
-                                                state.add_annotation(
-                                                    editor.filename.clone(),
-                                                    editor.target,
-                                                    content,
-                                                    editor.created_at(),
-                                                );
-                                            }
+                                    if editor.is_empty() {
+                                        if let Some(id) = editor.id {
+                                            state.remove_annotation(id);
                                         }
+                                    } else if let Some(id) = editor.id {
+                                        state.update_annotation(id, editor.content());
+                                    } else {
+                                        state.add_annotation(
+                                            editor.filename.clone(),
+                                            editor.target,
+                                            editor.content(),
+                                            editor.created_at(),
+                                        );
                                     }
                                     annotation_editor = None;
                                 }
@@ -1706,15 +1742,18 @@ fn run_app_internal(
                         KeyCode::Char(c @ ('m' | 'n')) if key.modifiers.is_empty() => {
                             state.move_hunk(c == 'm');
                         }
-                        KeyCode::Char('i') => {
+                        KeyCode::Char(c @ ('i' | 'I')) => {
                             if let Some(target) = state.annotation_target() {
                                 state.clear_selection();
                                 let filename =
                                     state.file_diffs[state.current_file].filename.clone();
-                                annotation_editor = Some(AnnotationEditor::new(filename, target));
+                                let mut editor = AnnotationEditor::new(filename, target);
+                                editor.send_immediately = c == 'I';
+                                annotation_editor = Some(editor);
+                                queued_at = None;
                             }
                         }
-                        KeyCode::Char('I') => {
+                        KeyCode::Char('a') => {
                             // Open annotations menu
                             if !state.annotations.is_empty() {
                                 let mut sorted_annotations = state.annotations.clone();
@@ -1733,14 +1772,16 @@ fn run_app_internal(
                         KeyCode::Char('r') => {
                             state.needs_reload = true;
                         }
-                        KeyCode::Char('s') => {
+                        KeyCode::Char('S') => {
+                            queued_at = None;
+                            active_modal = Some(pick_session(None));
+                        }
+                        KeyCode::Char('s') if key.modifiers.is_empty() => {
                             queued_at = None;
                             active_modal = Some(if state.annotations.is_empty() {
                                 Modal::info("OpenCode", "No annotations to send.")
                             } else {
-                                Modal::opencode_request("Loading project sessions…", || {
-                                    opencode::list_sessions().map(OpenCodeUpdate::Sessions)
-                                })
+                                send_review(session.as_ref(), state.format_annotations_for_export())
                             });
                         }
                         KeyCode::Char('y') => {
@@ -2024,15 +2065,23 @@ fn run_app_internal(
                                             },
                                             KeyBind {
                                                 key: "i",
-                                                description: "Annotate the focused hunk",
+                                                description: "Save a note on the focused hunk",
                                             },
                                             KeyBind {
                                                 key: "I",
-                                                description: "View all annotations",
+                                                description: "Send a hunk comment to OpenCode",
+                                            },
+                                            KeyBind {
+                                                key: "a",
+                                                description: "Manage saved annotations",
                                             },
                                             KeyBind {
                                                 key: "s",
-                                                description: "Send all annotations to an OpenCode session",
+                                                description: "Send all saved notes to OpenCode",
+                                            },
+                                            KeyBind {
+                                                key: "S",
+                                                description: "Select or switch OpenCode session",
                                             },
                                         ],
                                     },

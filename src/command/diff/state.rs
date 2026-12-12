@@ -1023,42 +1023,53 @@ impl AppState {
         self.annotations.retain(|a| a.id != id);
     }
 
-    /// Preserve review order and the comparison that each comment was made against.
     pub fn format_annotations_for_export(&self) -> String {
-        let mut result = String::new();
-        let mut previous = None;
-        for ann in &self.annotations {
-            if !result.is_empty() {
-                result.push_str("\n\n");
-            }
-            if previous != Some(&ann.comparison) {
-                write!(
-                    result,
-                    "Compare: {} -> {}\n\n",
-                    ann.comparison.base, ann.comparison.target
-                )
-                .unwrap();
-                previous = Some(&ann.comparison);
-            }
-            result.push_str(&ann.filename);
-            let AnnotationTarget {
-                start_line,
-                end_line,
-                ..
-            } = ann.target;
-            write!(result, ":{start_line}").unwrap();
-            if start_line != end_line {
-                write!(result, "-{end_line}").unwrap();
-            }
-            let revision = match ann.target.panel {
-                DiffPanelFocus::Old => &ann.comparison.base,
-                _ => &ann.comparison.target,
-            };
-            writeln!(result, " ({revision})").unwrap();
-            result.push_str(&ann.content);
-        }
-        result
+        format_review(self.annotations.iter().map(|ann| {
+            (
+                &ann.comparison,
+                ann.filename.as_str(),
+                ann.target,
+                ann.content.as_str(),
+            )
+        }))
     }
+
+    pub fn format_draft(&self, filename: &str, target: AnnotationTarget, content: &str) -> String {
+        format_review([(&self.comparison, filename, target, content)])
+    }
+}
+
+/// Saved comments and unsaved drafts share the same revision and line-range format.
+fn format_review<'a>(
+    comments: impl IntoIterator<Item = (&'a DiffComparison, &'a str, AnnotationTarget, &'a str)>,
+) -> String {
+    let mut result = String::new();
+    let mut previous = None;
+    for (comparison, filename, target, content) in comments {
+        if !result.is_empty() {
+            result.push_str("\n\n");
+        }
+        if previous != Some(comparison) {
+            write!(
+                result,
+                "Compare: {} -> {}\n\n",
+                comparison.base, comparison.target
+            )
+            .unwrap();
+            previous = Some(comparison);
+        }
+        write!(result, "{filename}:{}", target.start_line).unwrap();
+        if target.start_line != target.end_line {
+            write!(result, "-{}", target.end_line).unwrap();
+        }
+        let revision = match target.panel {
+            DiffPanelFocus::Old => &comparison.base,
+            _ => &comparison.target,
+        };
+        writeln!(result, " ({revision})").unwrap();
+        result.push_str(content);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1175,6 +1186,29 @@ mod tests {
             state.format_annotations_for_export(),
             "Compare: 1511c0a -> working tree\n\nREADME.md:21-23 (working tree)\n评论1\n第二行\n\nrelease.sh:5 (1511c0a)\ntrailing space "
         );
+    }
+
+    #[test]
+    fn draft_uses_the_current_comparison_without_changing_saved_notes() {
+        let mut state = AppState::new(working_tree(vec![make_file_diff("review.txt")]), None);
+        let target = state.annotation_target().unwrap();
+        state.add_annotation(
+            "review.txt".into(),
+            target,
+            "saved".into(),
+            SystemTime::UNIX_EPOCH,
+        );
+        let saved = state.format_annotations_for_export();
+        let deleted = AnnotationTarget {
+            panel: DiffPanelFocus::Old,
+            start_line: 4,
+            end_line: 6,
+        };
+        assert_eq!(
+            state.format_draft("other.txt", deleted, "只发这条\n第二行"),
+            "Compare: 1511c0a -> working tree\n\nother.txt:4-6 (1511c0a)\n只发这条\n第二行"
+        );
+        assert_eq!(state.format_annotations_for_export(), saved);
     }
 
     #[test]

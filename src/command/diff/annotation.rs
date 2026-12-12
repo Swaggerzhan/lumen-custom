@@ -16,6 +16,8 @@ pub enum AnnotationEditorResult {
     Continue,
     /// Save the annotation
     Save,
+    /// Send just this draft without adding it to the saved annotations.
+    Send,
     /// Cancel editing
     Cancel,
     /// Delete the annotation (when editing an existing annotation and content is emptied)
@@ -31,7 +33,7 @@ pub struct AnnotationEditor<'a> {
     pub target: AnnotationTarget,
     /// If editing an existing annotation, its id
     pub id: Option<u64>,
-    is_edit: bool,
+    pub send_immediately: bool,
     /// Original creation time (preserved when editing)
     original_created_at: Option<SystemTime>,
 }
@@ -49,7 +51,7 @@ impl<'a> AnnotationEditor<'a> {
             filename,
             target,
             id: None,
-            is_edit: false,
+            send_immediately: false,
             original_created_at: None,
         }
     }
@@ -57,7 +59,6 @@ impl<'a> AnnotationEditor<'a> {
     pub fn with_existing(mut self, id: u64, content: &str, created_at: SystemTime) -> Self {
         self.textarea = TextArea::new(content.lines().map(String::from).collect());
         self.id = Some(id);
-        self.is_edit = true;
         self.original_created_at = Some(created_at);
 
         let t = theme::get();
@@ -98,8 +99,11 @@ impl<'a> AnnotationEditor<'a> {
             }
 
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.is_empty() {
-                    if self.is_edit {
+                if self.send_immediately {
+                    // Only an explicit Enter should send a message to OpenCode.
+                    AnnotationEditorResult::Continue
+                } else if self.is_empty() {
+                    if self.id.is_some() {
                         AnnotationEditorResult::Delete
                     } else {
                         AnnotationEditorResult::Cancel
@@ -117,11 +121,13 @@ impl<'a> AnnotationEditor<'a> {
                     self.textarea.insert_char('\n');
                     AnnotationEditorResult::Continue
                 } else if self.is_empty() {
-                    if self.is_edit {
+                    if self.id.is_some() {
                         AnnotationEditorResult::Delete
                     } else {
                         AnnotationEditorResult::Cancel
                     }
+                } else if self.send_immediately {
+                    AnnotationEditorResult::Send
                 } else {
                     AnnotationEditorResult::Save
                 }
@@ -154,7 +160,7 @@ impl<'a> AnnotationEditor<'a> {
     /// painted on the leftmost column (matches saved line-range overlays).
     ///
     /// The box itself takes `area.height - 1` rows; the final row is a dim
-    /// `enter save · esc cancel` hint floating below the box.
+    /// action hint floating below the box.
     pub fn render_inline(
         &self,
         frame: &mut Frame,
@@ -248,9 +254,14 @@ impl<'a> AnnotationEditor<'a> {
         let key_style = Style::default().fg(t.ui.text_secondary);
         let label_style = Style::default().fg(t.ui.border_unfocused);
         let sep_style = Style::default().fg(t.ui.border_unfocused);
+        let action = if self.send_immediately {
+            " send"
+        } else {
+            " save"
+        };
         let hint_spans = vec![
             Span::styled("Enter", key_style),
-            Span::styled(" save", label_style),
+            Span::styled(action, label_style),
             Span::styled(" . ", sep_style),
             Span::styled("Esc", key_style),
             Span::styled(" cancel", label_style),

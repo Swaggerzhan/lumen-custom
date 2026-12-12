@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use ratatui::{prelude::*, widgets::Paragraph};
 
+use crate::command::diff::opencode::Session;
 use crate::command::diff::search::{SearchMode, SearchState};
 use crate::command::diff::theme;
 use crate::command::diff::PrInfo;
@@ -11,6 +12,7 @@ pub struct FooterData<'a> {
     pub commit_ref: &'a str,
     pub pr_info: Option<&'a PrInfo>,
     pub watching: bool,
+    pub session: Option<&'a Session>,
     pub current_file: usize,
     pub viewed_files: &'a HashSet<usize>,
     pub line_stats_added: usize,
@@ -268,22 +270,27 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
 
         let left_line = Line::from(left_spans);
         let right_line = Line::from(right_spans);
-
-        let footer_width = footer_area.width as usize;
-        let left_len = left_line.width();
-        let right_len = right_line.width();
-
-        // Simple left-aligned layout with right section
-        let padding = footer_width.saturating_sub(left_len + right_len);
-
-        let mut final_spans: Vec<Span> = left_line.spans;
-        final_spans.push(Span::styled(
-            " ".repeat(padding),
-            Style::default().bg(bg),
-        ));
-        final_spans.extend(right_line.spans);
-
-        let footer = Paragraph::new(Line::from(final_spans)).style(Style::default().bg(bg));
-        frame.render_widget(footer, footer_area);
+        let width = usize::from(footer_area.width);
+        let mut left_width = left_line.width().min(width);
+        let mut label = Line::default();
+        if let Some(session) = data.session {
+            label = Line::styled(format!(" S: {} ", session.label()), t.ui.highlight);
+            // Keep the destination visible even on long branch names. Clip by
+            // terminal cells, not bytes, so wide session titles stay intact.
+            let available = width.saturating_sub(right_line.width());
+            let reserved = label.width().min(available / 2);
+            left_width = left_width.min(available - reserved);
+        }
+        let right_width = right_line.width().min(width - left_width);
+        let [left, middle, right] = Layout::horizontal([
+            Constraint::Length(left_width as u16),
+            Constraint::Min(0),
+            Constraint::Length(right_width as u16),
+        ])
+        .areas(footer_area);
+        let style = Style::default().bg(bg);
+        frame.render_widget(Paragraph::new(left_line).style(style), left);
+        frame.render_widget(Paragraph::new(label).style(style), middle);
+        frame.render_widget(Paragraph::new(right_line).style(style), right);
     }
 }

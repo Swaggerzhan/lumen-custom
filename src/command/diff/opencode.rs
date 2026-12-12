@@ -12,6 +12,15 @@ pub(super) struct Session {
     pub title: Option<String>,
 }
 
+impl Session {
+    pub(super) fn label(&self) -> String {
+        let id = &self.id;
+        let suffix = id.get(id.len().saturating_sub(8)..).unwrap_or(id);
+        let title = self.title.as_deref().unwrap_or("Untitled");
+        format!("[{suffix}] {title}")
+    }
+}
+
 #[derive(Deserialize)]
 struct Location {
     project: Project,
@@ -19,7 +28,7 @@ struct Location {
 
 #[derive(Deserialize)]
 struct Project {
-    id: String,
+    directory: String,
 }
 
 #[derive(Deserialize)]
@@ -56,14 +65,15 @@ fn list_sessions_at(
         .ok_or_else(|| "OpenCode requires a UTF-8 working directory".to_string())?;
     let location_path = query_path("/api/location", &[("location[directory]", directory)]);
     let location: Location = parse_response(&get(&location_path)?, "location")?;
-    if location.project.id.is_empty() {
-        return Err("OpenCode returned an empty project ID".to_string());
+    if !Path::new(&location.project.directory).is_absolute() {
+        return Err("OpenCode returned an invalid project directory".to_string());
     }
 
+    // Changing Git origin can change the project ID without moving the checkout.
     let mut path = query_path(
         "/api/session",
         &[
-            ("project", &location.project.id),
+            ("directory", &location.project.directory),
             ("parentID", "null"),
             ("archived", "false"),
         ],
@@ -170,16 +180,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lists_only_current_project_roots_and_follows_opaque_cursors() {
-        let directory = Path::new("/work/项目 & review");
+    fn lists_sessions_by_exact_project_directory_across_remote_changes() {
+        let directory = Path::new("/work/项目 & review/src");
         let mut responses = [
             (
-                "/api/location?location%5Bdirectory%5D=%2Fwork%2F%E9%A1%B9%E7%9B%AE+%26+review",
-                r#"{"project":{"id":"project/a&b"}}"#,
+                "/api/location?location%5Bdirectory%5D=%2Fwork%2F%E9%A1%B9%E7%9B%AE+%26+review%2Fsrc",
+                r#"{"directory":"/work/项目 & review/src","project":{"id":"fork","directory":"/work/项目 & review","canonical":"/other/clone"}}"#,
             ),
             (
-                "/api/session?project=project%2Fa%26b&parentID=null&archived=false",
-                r#"{"data":[{"id":"ses_1","title":"Review"},{"id":"ses_2"}],"cursor":{"next":"opaque+/=&?"}}"#,
+                "/api/session?directory=%2Fwork%2F%E9%A1%B9%E7%9B%AE+%26+review&parentID=null&archived=false",
+                r#"{"data":[{"id":"ses_1","projectID":"upstream","title":"Review"},{"id":"ses_2","projectID":"fork"}],"cursor":{"next":"opaque+/=&?"}}"#,
             ),
             (
                 "/api/session?cursor=opaque%2B%2F%3D%26%3F",
@@ -210,7 +220,7 @@ mod tests {
     #[test]
     fn empty_session_page_is_valid() {
         let mut responses = [
-            r#"{"project":{"id":"project_1"}}"#,
+            r#"{"project":{"directory":"/work"}}"#,
             r#"{"data":[],"cursor":{"next":null}}"#,
         ]
         .into_iter();
@@ -228,7 +238,7 @@ mod tests {
             let error = list_sessions_at(Path::new("/work"), |_| {
                 calls += 1;
                 if calls == 1 {
-                    return Ok(br#"{"project":{"id":"project_1"}}"#.to_vec());
+                    return Ok(br#"{"project":{"directory":"/work"}}"#.to_vec());
                 }
                 assert!(calls <= 3);
                 Ok(serde_json::json!({"data": [], "cursor": {"next": cursor}})
@@ -244,7 +254,9 @@ mod tests {
     fn rejects_invalid_location_without_listing_other_projects() {
         for response in [
             r#"{}"#,
-            r#"{"project":{"id":""}}"#,
+            r#"{"project":{"id":"project_1"}}"#,
+            r#"{"project":{"directory":""}}"#,
+            r#"{"project":{"directory":"relative"}}"#,
             r#"{"project":"private text"}"#,
         ] {
             let mut calls = 0;
@@ -266,7 +278,7 @@ mod tests {
             r#"{"data":[]}"#,
             "not json",
         ] {
-            let mut responses = [r#"{"project":{"id":"project_1"}}"#, response].into_iter();
+            let mut responses = [r#"{"project":{"directory":"/work"}}"#, response].into_iter();
             let error = list_sessions_at(Path::new("/work"), |_| {
                 Ok(responses.next().unwrap().as_bytes().to_vec())
             })
@@ -281,7 +293,7 @@ mod tests {
         let error = list_sessions_at(Path::new("/work"), |_| {
             calls += 1;
             match calls {
-                1 => Ok(br#"{"project":{"id":"project_1"}}"#.to_vec()),
+                1 => Ok(br#"{"project":{"directory":"/work"}}"#.to_vec()),
                 2 => Ok(br#"{"data":[{"id":"ses_1"}],"cursor":{"next":"next"}}"#.to_vec()),
                 3 => Err("transport failure".to_string()),
                 _ => panic!("unexpected request"),

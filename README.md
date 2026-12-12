@@ -1,374 +1,41 @@
-<p align="center"><img src="https://github.com/user-attachments/assets/896f9239-134a-4428-9bb5-50ea59cdb5c3" alt="lumen" /></p>
+# lumen-custom
 
-# lumen
+这是 [Lumen](https://github.com/jnsahaj/lumen) 的个人维护版，主要改动集中在 `lumen diff`：用键盘阅读左右对照的代码，按变更块（hunk）写评论，再把评审意见发给 OpenCode。默认主题为 One Dark。
 
-A fast terminal diff viewer and code review TUI, written in Rust.
+在 Git 仓库里运行 `lumen diff`，查看最近一次提交（`HEAD`）与当前工作区的全部差异。
 
-[![Crates.io Total Downloads](https://img.shields.io/crates/d/lumen?label=downloads%20%40crates.io)](https://crates.io/crates/lumen)
-[![GitHub Releases](https://img.shields.io/github/downloads/jnsahaj/lumen/total?label=dowloads%20%40releases)](https://github.com/jnsahaj/lumen/releases)
-![GitHub License](https://img.shields.io/github/license/jnsahaj/lumen)
-![Crates.io Size](https://img.shields.io/crates/size/lumen)
+**自动刷新默认关闭。** 等 AI 改完，按 `r` 查看工作区相对 `HEAD` 的完整差异，而非仅看 AI 本轮的改动。需要自动刷新时，按 `w` 切换或启动时加 `--watch`。
 
-Review `git diff`, commits, branches, or GitHub PRs side-by-side without leaving your terminal. Ships as a single static Rust binary and stays snappy on multi-thousand-line diffs.
+## 阅读代码
 
-- Side-by-side diff viewer with tree-sitter syntax highlighting
-- Review GitHub Pull Requests with `lumen diff --pr 123`
-- Annotate diff hunks
-- Watch mode and stacked-commit review
-- Optional AI commit messages and change explanations (10+ providers)
-- Works with Git and Jujutsu (jj)
+| 快捷键 | 操作 |
+| --- | --- |
+| `Ctrl+w` 后按 `h` / `l` | 聚焦文件树 / 返回 diff。切换焦点保留两边的位置，不打开文件树里高亮的文件 |
+| 文件树中 `j` / `k` | 向下 / 向上移动，按 `Enter` 打开文件并返回 diff |
+| diff 中 `j` / `k` | 向下 / 向上移动阅读光标，尽量在上下各保留 10 行可见内容 |
+| `gg` / `G` | 跳到文件首行 / 末行 |
+| `m` / `n` | 选中下一个 / 上一个 hunk，光标跳到该块首行 |
+| `/` | 搜索当前文件。确认后用 `↓` 找下一个匹配，`↑` 或 `N` 找上一个 |
+| `y` | 复制鼠标选中的文字；没有选区时复制文件名 |
+| `r` | 手动刷新当前 diff |
 
-[![Demo](https://github.com/user-attachments/assets/dc425871-3826-4368-88d8-931b9403f0ec)](https://github.com/user-attachments/assets/70d07324-8394-423c-bbc3-9460ed84877b)
+**下划线表示读到哪一行，行号高亮表示正在评论哪个 hunk。** 左右对齐的两行共用一个光标位置，只有一侧有代码时也能停留。移动光标或用鼠标选中文字不会改变评论目标。
 
-## Table of Contents
-- [Getting Started](#getting-started-)
-  - [Prerequisites](#prerequisites)
-  - [Installation](#installation)
-- [Usage](#usage-)
-  - [Visual Diff Viewer](#visual-diff-viewer)
-- [AI Features](#ai-features-)
-  - [Configuration](#configuration)
-  - [Generate Commit Messages](#generate-commit-messages)
-  - [Generate Git Commands](#generate-git-commands)
-  - [Explain Changes](#explain-changes)
-  - [Tips & Tricks](#tips--tricks)
-  - [AI Providers](#ai-providers)
-- [Coding Agent Integrations](#coding-agent-integrations-)
-- [Advanced Configuration](#advanced-configuration-)
-  - [Configuration File](#configuration-file)
-  - [Configuration Precedence](#configuration-precedence)
+## 评论与发送
 
-## Getting Started 🔅
+`i` 和 `I` 都只评论当前 hunk。输入时用 `Ctrl+j` 换行，`Esc` 取消。
 
-### Prerequisites
-Before you begin, ensure you have:
-1. `git` installed on your system
-2. [fzf](https://github.com/junegunn/fzf) (optional) - Required for `lumen explain --list` command
-3. [mdcat](https://github.com/swsnr/mdcat) (optional) - Required for pretty output formatting
+| 快捷键 | 操作 |
+| --- | --- |
+| `i` | 按 `Enter` 保存到本地评论列表，可以跨文件收集多条评论 |
+| `I` | 按 `Enter` 只发送这一条。成功后关闭输入框，不加入评论列表，也不参与后续的 `s` 发送或 `q` 导出。失败时保留输入以便重试 |
+| `a` | 打开已保存评论列表，查看、编辑、删除、复制或导出评论 |
+| `s` | 将全部已保存评论合并为一条消息，直接发送到选中的 OpenCode 会话。发送后不退出、不清空评论 |
+| `S` | 选择或切换 OpenCode 会话，不发送消息。只列出工作目录与当前项目根目录完全一致的未归档主会话，更换 Git `origin` 不影响匹配 |
+| `q` | 退出，将已保存的评论原文及其位置输出到标准输出，不发送给 OpenCode |
 
-### Installation
+`I` 和 `s` 共用同一个会话。未选会话时，首次发送会弹出列表，用 `j` / `k` 选择，按 `Enter` 确认后立即发送，不用再按一次 `s`。底部状态栏显示当前会话，本次运行期间一直复用，按 `r` 刷新也不会改变。发送不会开启自动刷新。
 
-#### Using Homebrew (MacOS and Linux)
-```bash
-brew install jnsahaj/lumen/lumen
-```
+评论包含比较版本、文件路径和行号范围。优先使用新版本的行号，纯删除的 hunk 使用旧版本的行号。
 
-#### Using Cargo
-> [!IMPORTANT]
-> `cargo` is a package manager for `rust`,
-> and is installed automatically when you install `rust`.
-> See [installation guide](https://doc.rust-lang.org/cargo/getting-started/installation.html)
-```bash
-cargo install lumen
-```
-
-## Usage 🔅
-
-### Visual Diff Viewer
-
-Launch an interactive side-by-side diff viewer in your terminal:
-<img width="3456" height="2122" alt="image" src="https://github.com/user-attachments/assets/757e1187-1615-4e90-bee2-5a1f59ec0960" />
-
-```bash
-# View uncommitted changes
-lumen diff
-
-# View changes for a specific commit
-lumen diff HEAD~1
-
-# View changes between branches
-lumen diff main..feature/A
-
-# View changes in a GitHub Pull Request
-lumen diff --pr 123 # (--pr is optional)
-lumen diff https://github.com/owner/repo/pull/123
-
-# Open the PR associated with the current branch
-lumen diff --detect-pr
-
-# Filter to specific files
-lumen diff --file src/main.rs --file src/lib.rs
-
-# Watch mode - auto-refresh on file changes
-lumen diff --watch
-
-# Stacked mode - review commits one by one
-lumen diff main..feature --stacked
-
-# Jump to a specific file on open
-lumen diff --focus src/main.rs
-
-# Soft-wrap long lines (also settable in lumen.config.json)
-lumen diff --wrap
-```
-
-#### Stacked Diff Mode
-
-Review a range of commits one at a time with `--stacked`:
-
-```bash
-lumen diff main..feature --stacked
-lumen diff HEAD~5..HEAD --stacked
-```
-
-This displays each commit individually, letting you navigate through them:
-- `ctrl+h` / `ctrl+l`: Previous / next commit
-- Click the `‹` / `›` arrows in the header
-
-The header shows the current commit position, SHA, and message. Viewed files are tracked per commit, so your progress is preserved when navigating.
-
-When viewing a PR, you can mark files as viewed (syncs with GitHub) using the `space` keybinding.
-
-#### Theme Configuration
-
-Customize the diff viewer colors with preset themes:
-
-```bash
-# Using CLI flag
-lumen diff --theme dracula
-
-# Using environment variable
-LUMEN_THEME=catppuccin-mocha lumen diff
-
-# Or set permanently in config file (~/.config/lumen/lumen.config.json)
-{
-  "theme": "dracula"
-}
-```
-
-**Available themes:**
-| Theme | Value |
-|-------|-------|
-| Dark / Light | `dark`, `light` |
-| Catppuccin | `catppuccin-mocha`, `catppuccin-latte` |
-| Dracula | `dracula` |
-| Nord | `nord` |
-| One Dark (default) | `one-dark` |
-| Gruvbox | `gruvbox-dark`, `gruvbox-light` |
-| Solarized | `solarized-dark`, `solarized-light` |
-| Flexoki | `flexoki-dark`, `flexoki-light` |
-
-Priority: CLI flag > config file > `LUMEN_THEME` env var > `one-dark`.
-
-#### Selection & Annotations
-
-**Selection**: Click-drag in the content area for character-level selection, or on line numbers for line-level selection. Press `y` to copy.
-
-**Annotations**: Focus a hunk with `m` or `n`, then press `i` to annotate it. Moving the reading cursor or selecting text does not change the focused hunk.
-
-Annotated lines display a `▍` gutter indicator. Use `I` to view, edit, delete, copy, or export all annotations.
-
-#### Keybindings
-
-- `j/k` or up/down arrows: Move the file tree cursor or the shared diff row cursor
-- `m` / `n`: Jump to the next / previous hunk
-- `/`: Search in the current file. In the diff panel, `↓` finds the next match; `↑` or `N` finds the previous match.
-- `w`: Toggle watch mode
-- `tab`: Toggle sidebar
-- `space`: Mark file as viewed
-- `e`: Open file in editor
-- `y`: Copy selection (or filename)
-- `i`: Annotate the focused hunk
-- `I`: View all annotations
-- `ctrl+h/l`: Previous/next commit (stacked mode)
-- `?`: Show all keybindings
-
-## AI Features 🔅
-
-Lumen also bundles optional AI helpers for commit messages, explanations, and natural-language git commands. These require configuring an AI provider — the diff viewer above does not.
-
-### Configuration
-
-Run `lumen configure` for interactive setup (provider, API key, model). Settings are saved to `~/.config/lumen/lumen.config.json`.
-
-### Generate Commit Messages
-
-Create meaningful commit messages for your staged changes:
-
-```bash
-# Basic usage - generates a commit message based on staged changes
-lumen draft
-# Output: "feat(button.tsx): Update button color to blue"
-
-# Add context for more meaningful messages
-lumen draft --context "match brand guidelines"
-# Output: "feat(button.tsx): Update button color to align with brand identity guidelines"
-```
-
-### Generate Git Commands
-
-Ask Lumen to generate Git commands based on a natural language query:
-
-```bash
-lumen operate "squash the last 3 commits into 1 with the message 'squashed commit'"
-# Output: git reset --soft HEAD~3 && git commit -m "squashed commit" [y/N]
-```
-
-The command will display an explanation of what the generated command does, show any warnings for potentially dangerous operations, and prompt for confirmation before execution.
-
-### Explain Changes
-
-Understand what changed and why:
-
-```bash
-# Working directory or staged changes
-lumen explain
-lumen explain --staged
-
-# Specific commits or ranges
-lumen explain HEAD
-lumen explain HEAD~3..HEAD
-lumen explain main..feature/A
-
-# Ask specific questions
-lumen explain --query "What's the performance impact of these changes?"
-
-# Interactive commit selection (requires: fzf)
-lumen explain --list
-```
-
-### Tips & Tricks
-
-```bash
-# Copy commit message to clipboard (macOS / Linux)
-lumen draft | pbcopy
-lumen draft | xclip -selection c
-
-# Directly commit using the generated message
-lumen draft | git commit -F -
-```
-
-[lazygit](https://github.com/jesseduffield/lazygit) integration is available — see the [user config docs](https://github.com/jesseduffield/lazygit/blob/master/docs/Config.md) for binding `lumen draft` to a custom command.
-
-### AI Providers
-
-Configure your preferred AI provider:
-
-```bash
-# Using CLI arguments
-lumen -p openai -k "your-api-key" -m "gpt-5-mini" draft
-
-# Using environment variables
-export LUMEN_AI_PROVIDER="openai"
-export LUMEN_API_KEY="your-api-key"
-export LUMEN_AI_MODEL="gpt-5-mini"
-```
-
-#### Supported Providers
-
-| Provider | API Key Required | Models |
-|----------|-----------------|---------|
-| [OpenAI](https://platform.openai.com/docs/models) `openai` (Default) | Yes | `gpt-5.2`, `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-4.1`, `gpt-4.1-mini`, `o4-mini` (default: `gpt-5-mini`) |
-| [Claude](https://www.anthropic.com/pricing) `claude` | Yes | `claude-sonnet-4-5-20250930`, `claude-opus-4-5-20251115`, `claude-haiku-4-5-20251015` (default: `claude-sonnet-4-5-20250930`) |
-| [Gemini](https://ai.google.dev/) `gemini` | Yes (free tier) | `gemini-3-pro`, `gemini-3-flash-preview`, `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite` (default: `gemini-2.5-flash`) |
-| [Groq](https://console.groq.com/docs/models) `groq` | Yes (free) | `llama-3.3-70b-versatile`, `llama-3.1-8b-instant`, `meta-llama/llama-4-maverick-17b-128e-instruct`, `openai/gpt-oss-120b` (default: `llama-3.3-70b-versatile`) |
-| [DeepSeek](https://www.deepseek.com/) `deepseek` | Yes | `deepseek-chat` (V3.2), `deepseek-reasoner` (default: `deepseek-chat`) |
-| [xAI](https://x.ai/) `xai` | Yes | `grok-4`, `grok-4-mini`, `grok-4-mini-fast` (default: `grok-4-mini-fast`) |
-| [OpenCode Zen](https://opencode.ai/docs/zen) `opencode-zen` | Yes | [see list](https://opencode.ai/docs/zen#models) (default: `claude-sonnet-4-5`) |
-| [Ollama](https://github.com/ollama/ollama) `ollama` | No (local) | [see list](https://ollama.com/library) (default: `llama3.2`) |
-| [OpenRouter](https://openrouter.ai/) `openrouter` | Yes | [see list](https://openrouter.ai/models) (default: `anthropic/claude-sonnet-4.5`) |
-| [Vercel AI Gateway](https://vercel.com/docs/ai-gateway) `vercel` | Yes | [see list](https://vercel.com/docs/ai-gateway/supported-models) (default: `anthropic/claude-sonnet-4.5`) |
-
-## Coding Agent Integrations 🔅
-
-Press `i` to annotate the focused hunk. Then choose how to deliver the review:
-
-- **Send to OpenCode without leaving the diff:** With the OpenCode v2 `opencode` CLI on your `PATH`, press `s` to list sessions in the current project. Select one with `↑`/`↓` and press `Enter` to send **all** annotations as one message, or `Esc` to cancel. The annotations stay in Lumen.
-- **Print on exit:** Press `q` to exit and write all annotations to stdout. This does not require OpenCode. When stdout is captured, the TUI uses `/dev/tty` so the captured text contains no terminal escape codes.
-
-For agents with a shell escape, use the stdout workflow:
-
-| Agent | How to trigger |
-|-------|----------------|
-| Claude Code | `!lumen diff` |
-| Codex | `!lumen diff` |
-| Any agent with shell access | `lumen diff` from a tool/bash call |
-
-## Advanced Configuration 🔅
-
-### Configuration File
-Lumen supports configuration through a JSON file. You can place the configuration file in one of the following locations:
-
-1. Project Root: Create a lumen.config.json file in your project's root directory.
-2. Custom Path: Specify a custom path using the --config CLI option.
-3. Global Configuration (Optional): Place a lumen.config.json file in your system's default configuration directory:
-    - Linux/macOS: `~/.config/lumen/lumen.config.json`
-    - Windows: `%USERPROFILE%\.config\lumen\lumen.config.json`
-
-Lumen will load configurations in the following order of priority:
-
-1. CLI arguments (highest priority)
-2. Configuration file specified by --config
-3. Project root lumen.config.json
-4. Global configuration file (lowest priority)
-
-```json
-{
-  "provider": "openai",
-  "model": "gpt-5-mini",
-  "api_key": "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-  "theme": "catppuccin-mocha",
-  "wrap": true,
-  "draft": {
-    "commit_types": {
-      "docs": "Documentation only changes",
-      "style": "Changes that do not affect the meaning of the code",
-      "refactor": "A code change that neither fixes a bug nor adds a feature",
-      "perf": "A code change that improves performance",
-      "test": "Adding missing tests or correcting existing tests",
-      "build": "Changes that affect the build system or external dependencies",
-      "ci": "Changes to our CI configuration files and scripts",
-      "chore": "Other changes that don't modify src or test files",
-      "revert": "Reverts a previous commit",
-      "feat": "A new feature",
-      "fix": "A bug fix"
-    }
-  }
-}
-```
-
-### Configuration Precedence
-Options are applied in the following order (highest to lowest priority):
-1. CLI Flags
-2. Configuration File
-3. Environment Variables
-4. Default options
-
-Example: Using different providers for different projects:
-```bash
-# Set global defaults in .zshrc/.bashrc
-export LUMEN_AI_PROVIDER="openai"
-export LUMEN_AI_MODEL="gpt-5-mini"
-export LUMEN_API_KEY="sk-xxxxxxxxxxxxxxxxxxxxxxxx"
-
-# Override per project using config file
-{
-  "provider": "ollama",
-  "model": "llama3.2"
-}
-
-# Or override using CLI flags
-lumen -p "ollama" -m "llama3.2" draft
-```
-## Contributors
-
-<a href="https://github.com/jnsahaj/lumen/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=jnsahaj/lumen" />
-</a>
-
-Made with [contrib.rocks](https://contrib.rocks).
-
-### Interested in Contributing?
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-# Star History
-
-<p align="center">
-  <a target="_blank" href="https://star-history.com/#jnsahaj/lumen&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=jnsahaj/lumen&type=Date&theme=dark">
-      <img alt="GitHub Star History for jnsahaj/lumen" src="https://api.star-history.com/svg?repos=jnsahaj/lumen&type=Date">
-    </picture>
-  </a>
-</p>
+发送评论需要安装 OpenCode v2 CLI，并确保能在终端直接运行 `opencode`。消息会进入会话队列，不打断正在执行的任务。仅查看 diff、写评论或用 `q` 导出不需要 OpenCode。

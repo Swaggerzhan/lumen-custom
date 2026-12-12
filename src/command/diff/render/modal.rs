@@ -41,19 +41,29 @@ pub enum FileStatus {
 }
 
 pub enum OpenCodeUpdate {
-    Sessions(Vec<Session>),
+    Sessions {
+        sessions: Vec<Session>,
+        pending_review: Option<String>,
+    },
     Queued,
+}
+
+#[derive(Clone, Copy)]
+pub enum OpenCodeTask {
+    LoadSessions,
+    Send,
 }
 
 pub enum ModalContent {
     Info { title: String, message: String },
     OpenCodePending {
-        message: &'static str,
+        task: OpenCodeTask,
         response: Receiver<Result<OpenCodeUpdate, String>>,
     },
     OpenCodeSessions {
         sessions: Vec<Session>,
         selected: usize,
+        pending_review: Option<String>,
     },
     KeyBindings {
         title: String,
@@ -91,7 +101,10 @@ pub struct Modal {
 #[derive(Clone)]
 pub enum ModalResult {
     Dismissed,
-    SendToSession(String),
+    SessionSelected {
+        session: Session,
+        pending_review: Option<String>,
+    },
     FileSelected(usize),
     /// User picked a result in the global search; jump to that file + line
     /// and pin the line to the top of the content area.
@@ -118,7 +131,7 @@ impl Modal {
     }
 
     pub fn opencode_request(
-        message: &'static str,
+        task: OpenCodeTask,
         request: impl FnOnce() -> Result<OpenCodeUpdate, String> + Send + 'static,
     ) -> Self {
         let (tx, response) = mpsc::channel();
@@ -126,7 +139,7 @@ impl Modal {
             let _ = tx.send(request());
         });
         Self {
-            content: ModalContent::OpenCodePending { message, response },
+            content: ModalContent::OpenCodePending { task, response },
         }
     }
 
@@ -141,11 +154,19 @@ impl Modal {
         }
     }
 
-    pub fn opencode_sessions(sessions: Vec<Session>) -> Self {
+    pub fn opencode_sessions(
+        sessions: Vec<Session>,
+        current: Option<&Session>,
+        pending_review: Option<String>,
+    ) -> Self {
+        let selected = current
+            .and_then(|active| sessions.iter().position(|s| s.id == active.id))
+            .unwrap_or(0);
         Self {
             content: ModalContent::OpenCodeSessions {
                 sessions,
-                selected: 0,
+                selected,
+                pending_review,
             },
         }
     }
@@ -271,11 +292,25 @@ impl Modal {
             ModalContent::Info { title, message } => {
                 self.render_info(frame, modal_area, title, message);
             }
-            ModalContent::OpenCodePending { message, .. } => {
+            ModalContent::OpenCodePending { task, .. } => {
+                let message = match task {
+                    OpenCodeTask::LoadSessions => "Loading project sessions…",
+                    OpenCodeTask::Send => "Sending review…",
+                };
                 self.render_info(frame, modal_area, "OpenCode", message);
             }
-            ModalContent::OpenCodeSessions { sessions, selected } => {
-                self.render_sessions(frame, modal_area, sessions, *selected);
+            ModalContent::OpenCodeSessions {
+                sessions,
+                selected,
+                pending_review,
+            } => {
+                self.render_sessions(
+                    frame,
+                    modal_area,
+                    sessions,
+                    *selected,
+                    pending_review.is_some(),
+                );
             }
             ModalContent::KeyBindings { title, sections, scroll, content_height } => {
                 self.render_keybindings(frame, modal_area, title, sections, *scroll, *content_height);
@@ -460,11 +495,23 @@ impl Modal {
         area: Rect,
         sessions: &[Session],
         selected: usize,
+        send_on_enter: bool,
     ) {
         let t = theme::get();
+        let (title, hint) = if send_on_enter {
+            (
+                " Send review to OpenCode ",
+                " j/k select · Enter send · Esc cancel ",
+            )
+        } else {
+            (
+                " OpenCode sessions ",
+                " j/k select · Enter use session · Esc cancel ",
+            )
+        };
         let block = Block::default()
-            .title(" Send all annotations to OpenCode ")
-            .title_bottom(" ↑/↓ select · Enter send · Esc cancel ")
+            .title(title)
+            .title_bottom(hint)
             .title_style(Style::default().fg(t.ui.border_focused).bold())
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
@@ -486,10 +533,7 @@ impl Modal {
                 } else {
                     Style::default().fg(t.ui.text_primary)
                 };
-                let title = session.title.as_deref().unwrap_or("Untitled");
-                let id = &session.id;
-                let suffix = id.get(id.len().saturating_sub(8)..).unwrap_or(id);
-                ListItem::new(format!("  [{suffix}] {title}")).style(style)
+                ListItem::new(format!("  {}", session.label())).style(style)
             });
 
         let list = List::new(list_items);
@@ -1007,19 +1051,24 @@ impl Modal {
     /// Handle keyboard input for the modal.
     /// Returns Some(ModalResult) if the modal should close.
     pub fn handle_input(&mut self, key: KeyEvent, terminal_height: u16) -> Option<ModalResult> {
-        // FilePicker, Annotations, and GlobalSearch handle their own dismiss logic
-        // (they consume printable chars for query input).
+        // Text inputs handle dismissals themselves. Once a prompt is submitted,
+        // Esc cannot cancel it; Ctrl+C can still stop waiting for a stuck CLI.
         if !matches!(
             self.content,
             ModalContent::FilePicker { .. }
                 | ModalContent::Annotations { .. }
                 | ModalContent::GlobalSearch { .. }
         ) {
-            // Close on Esc, q, or Ctrl+C
-            if key.code == KeyCode::Esc
-                || key.code == KeyCode::Char('q')
-                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-            {
+            let sending = matches!(
+                self.content,
+                ModalContent::OpenCodePending {
+                    task: OpenCodeTask::Send,
+                    ..
+                }
+            );
+            let interrupt = key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL);
+            if interrupt || (!sending && matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))) {
                 return Some(ModalResult::Dismissed);
             }
         }
@@ -1033,7 +1082,11 @@ impl Modal {
                 None
             }
             ModalContent::OpenCodePending { .. } => None,
-            ModalContent::OpenCodeSessions { sessions, selected } => match key.code {
+            ModalContent::OpenCodeSessions {
+                sessions,
+                selected,
+                pending_review,
+            } => match key.code {
                 KeyCode::Down | KeyCode::Char('j') => {
                     if *selected < sessions.len().saturating_sub(1) {
                         *selected += 1;
@@ -1044,9 +1097,13 @@ impl Modal {
                     *selected = selected.saturating_sub(1);
                     None
                 }
-                KeyCode::Enter => sessions
-                    .get(*selected)
-                    .map(|session| ModalResult::SendToSession(session.id.clone())),
+                KeyCode::Enter => {
+                    let session = sessions.get(*selected)?.clone();
+                    Some(ModalResult::SessionSelected {
+                        session,
+                        pending_review: pending_review.take(),
+                    })
+                }
                 _ => None,
             },
             ModalContent::KeyBindings { scroll, content_height, .. } => {
@@ -1932,18 +1989,37 @@ fn calculate_keybindings_visible_height(terminal_height: u16, content_height: u1
 mod tests {
     use super::*;
 
+    fn sessions() -> Vec<Session> {
+        ["ses_first", "ses_second"]
+            .map(|id| Session {
+                id: id.into(),
+                title: Some("Same title".into()),
+            })
+            .into()
+    }
+
     #[test]
-    fn session_picker_sends_only_the_selected_id_on_enter() {
-        let sessions = ["ses_first", "ses_second"].map(|id| Session {
-            id: id.into(),
-            title: Some("Same title".into()),
-        });
-        let mut modal = Modal::opencode_sessions(sessions.into());
+    fn first_send_carries_the_review_to_the_selected_session() {
+        let mut modal = Modal::opencode_sessions(sessions(), None, Some("review".into()));
         let mut press = |key| modal.handle_input(KeyEvent::new(key, KeyModifiers::NONE), 24);
         assert!(press(KeyCode::Down).is_none());
-        assert!(
-            matches!(press(KeyCode::Enter), Some(ModalResult::SendToSession(id)) if id == "ses_second")
-        );
+        assert!(matches!(
+            press(KeyCode::Enter),
+            Some(ModalResult::SessionSelected { session, pending_review: Some(text) })
+                if session.id == "ses_second" && text == "review"
+        ));
+    }
+
+    #[test]
+    fn session_picker_preselects_the_current_id_without_sending() {
+        let current = &sessions()[1];
+        let mut modal = Modal::opencode_sessions(sessions(), Some(current), None);
+        let mut press = |key| modal.handle_input(KeyEvent::new(key, KeyModifiers::NONE), 24);
+        assert!(matches!(
+            press(KeyCode::Enter),
+            Some(ModalResult::SessionSelected { session, pending_review: None })
+                if session.id == "ses_second"
+        ));
         assert!(matches!(press(KeyCode::Esc), Some(ModalResult::Dismissed)));
     }
 }

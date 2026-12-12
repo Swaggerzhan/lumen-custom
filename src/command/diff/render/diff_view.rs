@@ -7,6 +7,7 @@ use ratatui::{
 
 use crate::command::diff::context::{compute_context_lines, ContextLine};
 use crate::command::diff::highlight::{highlight_line_spans, FileHighlighter};
+use crate::command::diff::opencode::Session;
 use crate::command::diff::search::{MatchPanel, SearchState};
 use crate::command::diff::state::{Annotation, AnnotationTarget, DiffViewport};
 use crate::command::diff::theme;
@@ -951,14 +952,17 @@ impl DiffLineStyle {
     }
 }
 
-pub fn render_empty_state(frame: &mut Frame, watching: bool) {
+pub fn render_empty_state(frame: &mut Frame, watching: bool, session: Option<&Session>) {
     let watch_hint = if watching {
         " (watching for changes...)"
     } else {
         ""
     };
-    let msg = Paragraph::new(format!("No changes detected.{}", watch_hint))
-        .block(Block::default().title(" Git Review ").borders(Borders::ALL));
+    let mut block = Block::default().title(" Git Review ").borders(Borders::ALL);
+    if let Some(session) = session {
+        block = block.title_bottom(format!(" S: {} ", session.label()));
+    }
+    let msg = Paragraph::new(format!("No changes detected.{}", watch_hint)).block(block);
     frame.render_widget(msg, frame.area());
 }
 
@@ -1295,6 +1299,7 @@ pub fn render_diff<'a>(
     total_added: usize,
     total_removed: usize,
     editor: Option<&AnnotationEditor>,
+    session: Option<&Session>,
 ) -> (usize, Vec<(usize, usize)>, Vec<(u64, Rect)>, Option<Rect>) {
     let area = frame.area();
     let t = theme::get();
@@ -1391,6 +1396,7 @@ pub fn render_diff<'a>(
                 commit_ref,
                 pr_info,
                 watching,
+                session,
                 current_file,
                 viewed_files,
                 line_stats_added: 0,
@@ -2106,6 +2112,7 @@ pub fn render_diff<'a>(
             commit_ref,
             pr_info,
             watching,
+            session,
             current_file,
             viewed_files,
             line_stats_added: line_stats.added,
@@ -2168,7 +2175,7 @@ mod tests {
                             0, 0, 0, &HashSet::new(), &settings, hunks.len(), DiffFullscreen::None,
                             &SearchState::default(), "HEAD", None, Some(focus), &hunks, false,
                             None, 0, 0, &rows, "git", std::iter::empty(), &Selection::default(),
-                            &old_hl, &new_hl, 0, 0, None,
+                            &old_hl, &new_hl, 0, 0, None, None,
                         );
                     })
                     .unwrap();
@@ -2234,7 +2241,7 @@ mod tests {
                         0, 0, 0, &HashSet::new(),
                         &settings, 1, DiffFullscreen::None, &SearchState::default(), "HEAD", None,
                         Some(0), &[0], false, None, 0, 0, &rows, "git", std::iter::empty(),
-                        &Selection::default(), &old, &new, 200, 0, Some(&editor),
+                        &Selection::default(), &old, &new, 200, 0, Some(&editor), None,
                     );
                     assert_eq!(
                         rect,

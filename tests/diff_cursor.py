@@ -1,6 +1,7 @@
 """Run with `python3 tests/diff_cursor.py [path/to/lumen]`. Requires Git and tmux."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -40,10 +41,33 @@ def check_diff(binary, root):
     repo = root / "repo"
     repo.mkdir()
     output = root / "review"
+    # Never talk to a live OpenCode service. Record successful prompts outside the repo.
+    opencode = root / "opencode"
+    opencode.write_text(r"""#!/bin/sh
+set -eu
+test "$1" = api
+case "$2:$3" in
+    get:/api/location*) echo '{"project":{"id":"fork","directory":"/test-root"}}' ;;
+    'get:/api/session?directory=%2Ftest-root&parentID=null&archived=false')
+        echo '{"data":[
+            {"id":"ses_1","title":"Alpha","projectID":"upstream"},
+            {"id":"ses_2","title":"Beta"},
+            {"id":"ses_a0123456789","title":"缓存更新 · 同步检查"}
+        ],"cursor":{}}' ;;
+    post:/api/session/*/prompt)
+        if test -f "$HOME/reject"; then echo 'HTTP 503' >&2; exit 1; fi
+        test "$4" = --data
+        printf '%s\t%s\n' "$3" "$5" >> "$HOME/prompts" ;;
+    *) exit 1 ;;
+esac
+""")
+    opencode.chmod(0o700)
+    prompts = root / "prompts"
+    prompts.touch()
     env = {
         "HOME": str(root),
         "LANG": "C.UTF-8",
-        "PATH": os.environ["PATH"],
+        "PATH": str(root) + os.pathsep + os.environ["PATH"],
         "SHELL": "/bin/sh",
         "TERM": "xterm-256color",
     }
@@ -60,6 +84,8 @@ def check_diff(binary, root):
     old = [f"A-{i:03d}" for i in range(1, 107)]
     write("a.txt", old)
     write("c.txt", [f"C-{i:03d}" for i in range(1, 100)])
+    cache_file = "review_session_cache.rs"
+    write(cache_file, ["old"])
     run("git", "add", ".")
     run("git", "-c", "user.name=Tester", "-c", "user.email=test@example.com",
         "commit", "-qm", "base")
@@ -74,8 +100,26 @@ def check_diff(binary, root):
     # Use a private server, so the test never sends keys to the user's tmux.
     tmux = ["tmux", "-u", "-f", "/dev/null", "-S", str(root / "socket")]
 
+    def start(focus):
+        command = 'exec "$1" diff --wrap --focus "$2" > "$3"'
+        run(*tmux, "new-session", "-d", "-s", "review", "-x", "120", "-y", "43",
+            "-c", str(repo), "/bin/sh", "-c", command, "sh", str(binary), focus, str(output))
+
     def keys(*seq):
         run(*tmux, "send-keys", "-t", "review", *seq)
+
+    def quit_and_check(expected):
+        if output.read_bytes():
+            raise AssertionError("Review printed before q")
+        keys("q")
+        deadline = time.monotonic() + 6
+        while run(*tmux, "list-sessions", check=False):
+            if time.monotonic() >= deadline:
+                raise AssertionError("Lumen did not exit after q")
+            time.sleep(0.04)
+        actual = output.read_text()
+        if actual != expected:
+            raise AssertionError(f"Expected {expected!r}, got {actual!r}")
 
     def wait(label, predicate):
         deadline = time.monotonic() + 6
@@ -100,11 +144,63 @@ def check_diff(binary, root):
         keys("Enter")
         wait("editor closed", lambda text, _: "Enter save" not in text)
 
-    try:
-        command = 'exec "$1" diff --wrap --focus a.txt > "$2"'
-        run(*tmux, "new-session", "-d", "-s", "review", "-x", "120", "-y", "43",
-            "-c", str(repo), "/bin/sh", "-c", command, "sh", str(binary), str(output))
+    def queued(session, review, count):
+        wait("queued review", lambda text, _: "Review queued in OpenCode" in text)
+        lines = prompts.read_text().splitlines()
+        path, payload = lines[-1].split("\t", 1)
+        expected = {"text": "User Review 意见如下：\n\n" + review, "delivery": "queue"}
+        if (len(lines), path, json.loads(payload)) != (
+            count, f"/api/session/{session}/prompt", expected
+        ):
+            raise AssertionError(f"Unexpected prompts: {lines}")
 
+    def check_immediate_review():
+        # A fresh invocation must not reuse the previous invocation's session.
+        prompts.write_text("")
+        run("git", "branch", "-m", "feature/refresh-reviews")
+        write(cache_file, ["after"])
+        start(cache_file)
+        at(1, "oldafter")
+        keys("I")
+        wait("immediate editor", lambda text, _: "Enter send" in text)
+        keys("-l", "检查缓存")
+        keys("C-j")
+        keys("-l", "请修改")
+        keys("Enter")
+        wait("new session picker", lambda text, _: "Enter send" in text and "缓存更新" in text)
+        keys("j", "j", "Enter")
+        review = f"Compare: {base} -> working tree\n\n{cache_file}:1 (working tree)\n检查缓存\n请修改"
+        queued("ses_a0123456789", review, 1)
+
+        keys("S")
+        wait("switch picker", lambda text, _: "Enter use session" in text)
+        keys("k", "Escape")
+        wait("cancelled switch", lambda text, _: "Enter use session" not in text
+             and "S: [23456789] 缓存更新" in text)
+
+        # tmux briefly shows the clipped previous frame on resize. Wait for the
+        # right edge to be redrawn before checking the wide characters.
+        for width in (120, 100, 90, 80, 75, 64):
+            run(*tmux, "resize-window", "-t", "review", "-x", str(width), "-y", "28")
+            wait(f"session and hunk count at {width} columns",
+                 lambda text, _: all(part in text.splitlines()[-1]
+                                     for part in ("S: [23456789] 缓存", "(1/1 hunk)", "? help")))
+
+        write(cache_file, ["newer"])
+        time.sleep(1.1)  # Longer than the file watcher's 500 ms debounce.
+        at(1, "oldafter")
+        at(1, "oldnewer", "r")
+        wait("session after manual refresh", lambda text, _: "S: [23456789] 缓存" in text)
+        keys("s")
+        wait("nothing saved", lambda text, _: "No annotations to send" in text)
+        keys("Enter")
+        wait("closed notice", lambda text, _: "No annotations to send" not in text)
+        quit_and_check("")
+        if len(prompts.read_text().splitlines()) != 1:
+            raise AssertionError("Immediate comment sent more than once")
+
+    try:
+        start("a.txt")
         at(2, "A-002")
         at(3, "A-003", "j")
         at(4, "A-004A-004", "j")
@@ -133,7 +229,52 @@ def check_diff(binary, root):
         wait("copy selection tooltip", lambda text, _: " copy " in text)
         note("review-delete")
 
+        saved = (
+            f"Compare: {base} -> working tree\n\n"
+            "a.txt:5-6 (working tree)\nreview-insert\n\n"
+            f"a.txt:2-3 ({base})\nreview-delete"
+        )
+        keys("a")
+        wait("saved annotations", lambda text, _: "Annotations" in text and "review-delete" in text)
+        keys("Escape")
+        wait("closed annotations", lambda text, _: "Annotations" not in text)
+        keys("I")
+        wait("immediate editor", lambda text, _: "Enter send" in text)
+        keys("-l", "cancel-me")
+        keys("Enter")
+        wait("first send picker", lambda text, _: "Alpha" in text and "Beta" in text)
+        keys("Escape")
+        wait("draft after cancel", lambda text, _: "cancel-me" in text and "Alpha" not in text)
+        keys("Escape")
+        wait("discarded draft", lambda text, _: "cancel-me" not in text)
+        keys("s")
+        wait("batch picker", lambda text, _: "Alpha" in text and "Beta" in text)
+        keys("j", "Enter")
+        queued("ses_2", saved, 1)
+
+        # Sending just the draft reuses Beta. A failed request must not lose the draft.
+        (root / "reject").touch()
+        keys("I")
+        wait("immediate editor", lambda text, _: "Enter send" in text and "Beta" in text)
+        keys("-l", "fix-deletion")
+        keys("Enter")
+        wait("send failure", lambda text, _: "HTTP 503" in text)
+        keys("Escape")
+        wait("retry draft", lambda text, _: "fix-deletion" in text and "HTTP 503" not in text)
+        (root / "reject").unlink()
+        keys("Enter")
+        queued("ses_2", f"Compare: {base} -> working tree\n\na.txt:2-3 ({base})\nfix-deletion", 2)
+        wait("draft removed", lambda text, _: "fix-deletion" not in text and "Enter send" not in text)
+
+        keys("S")
+        wait("session switch", lambda text, _: "Enter use session" in text)
+        keys("k", "Enter")
+        wait("switched without sending", lambda text, _: "S: [ses_1] Alpha" in text)
         at(1, "B-001", "C-w", "h", "Enter")
+        b = repo / "b.txt"
+        b.write_text(b.read_text().replace("B-001", "reloaded"))
+        at(1, "reloaded", "r")
+        wait("session after reload", lambda text, _: "S: [ses_1] Alpha" in text)
         run(*tmux, "resize-window", "-t", "review", "-x", "120", "-y", "12")
         wait("short viewport", lambda text, _: len(text.splitlines()) == 12)
         at(5, "B-003", "j", "j")  # B-002 wraps to three screen rows.
@@ -143,21 +284,11 @@ def check_diff(binary, root):
         at(5, "C-040", *("j" * 39))
         note("deleted-file")
 
-        if output.read_bytes():
-            raise AssertionError("Review printed before q")
-        keys("q")
-        deadline = time.monotonic() + 6
-        while not output.read_bytes().endswith(b"\n") and time.monotonic() < deadline:
-            time.sleep(0.04)
-        expected = (
-            f"Compare: {base} -> working tree\n\n"
-            "a.txt:5-6 (working tree)\nreview-insert\n\n"
-            f"a.txt:2-3 ({base})\nreview-delete\n\n"
-            f"c.txt:1-99 ({base})\ndeleted-file\n"
-        )
-        actual = output.read_text()
-        if actual != expected:
-            raise AssertionError(f"Expected {expected!r}, got {actual!r}")
+        saved += f"\n\nc.txt:1-99 ({base})\ndeleted-file"
+        keys("s")
+        queued("ses_1", saved, 3)
+        quit_and_check(saved + "\n")
+        check_immediate_review()
     finally:
         run(*tmux, "kill-server", check=False)
 
@@ -171,4 +302,4 @@ if __name__ == "__main__":
         parser.error(f"Not executable: {binary}. Build with cargo build --release first.")
     with tempfile.TemporaryDirectory(prefix="lumen-cursor-") as tmp:
         check_diff(binary, Path(tmp))
-    print("PASS: diff cursor, scrolling, focus, and hunk-only review export")
+    print("PASS: diff cursor, scrolling, focus, review export, OpenCode sessions and delivery")
