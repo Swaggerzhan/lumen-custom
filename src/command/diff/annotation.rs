@@ -7,7 +7,7 @@ use ratatui::{
 };
 use tui_textarea::TextArea;
 
-use super::state::AnnotationTarget;
+use super::state::{AnnotationTarget, CursorLine};
 use super::theme;
 
 /// Result of handling input in the annotation editor
@@ -25,6 +25,21 @@ pub enum AnnotationEditorResult {
 }
 
 const MIN_INNER_LINES: usize = 3;
+
+pub(super) fn annotation_top_border(
+    cursor: CursorLine,
+    width: usize,
+    has_gutter: bool,
+    style: Style,
+) -> Line<'static> {
+    let gutter = if has_gutter { '▍' } else { ' ' };
+    let mut label = format!(" Cursor: {cursor} ");
+    if label.len() > width {
+        label = cursor.to_string();
+    }
+    let title = if label.len() <= width { &label } else { "" };
+    Line::styled(format!("{gutter}┌{title:─<width$}┐"), style)
+}
 
 /// Inline editor for the focused hunk's annotation.
 pub struct AnnotationEditor<'a> {
@@ -185,17 +200,7 @@ impl<'a> AnnotationEditor<'a> {
         let border_width = area.width.saturating_sub(3) as usize;
 
         // Top border
-        let top = if has_gutter {
-            Line::from(vec![
-                Span::styled("▍", indicator_style),
-                Span::styled(format!("┌{}┐", "─".repeat(border_width)), border_style),
-            ])
-        } else {
-            Line::from(vec![Span::styled(
-                format!(" ┌{}┐", "─".repeat(border_width)),
-                border_style,
-            )])
-        };
+        let top = annotation_top_border(self.target.cursor, border_width, has_gutter, border_style);
         frame.render_widget(
             Paragraph::new(top).style(row_bg),
             Rect::new(area.x, area.y, area.width, 1),

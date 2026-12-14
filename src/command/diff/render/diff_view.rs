@@ -5,13 +5,13 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+use crate::command::diff::annotation::{annotation_top_border, AnnotationEditor};
 use crate::command::diff::context::{compute_context_lines, ContextLine};
 use crate::command::diff::highlight::{highlight_line_spans, FileHighlighter};
 use crate::command::diff::opencode::Session;
 use crate::command::diff::search::{MatchPanel, SearchState};
-use crate::command::diff::state::{Annotation, AnnotationTarget, DiffViewport};
+use crate::command::diff::state::{Annotation, AnnotationTarget, DiffViewport, TreeCache};
 use crate::command::diff::theme;
-use crate::command::diff::{annotation::AnnotationEditor, state::TreeCache};
 
 /// One overlay slot in the rendered diff: either a saved annotation or the
 /// active inline editor (new or editing an existing annotation).
@@ -1144,17 +1144,12 @@ fn render_annotation_overlays(
         let has_gutter = !suppress_gutter;
 
         // Add top border — gutter indicator continues into the box
-        if has_gutter {
-            ann_lines.push(Line::from(vec![
-                Span::styled("▍", indicator_style),
-                Span::styled(format!("┌{}┐", "─".repeat(border_width)), border_style_ann),
-            ]));
-        } else {
-            ann_lines.push(Line::from(vec![Span::styled(
-                format!(" ┌{}┐", "─".repeat(border_width)),
-                border_style_ann,
-            )]));
-        }
+        ann_lines.push(annotation_top_border(
+            annotation.target.cursor,
+            border_width,
+            has_gutter,
+            border_style_ann,
+        ));
 
         // Add content lines
         for content_line in content_lines
@@ -2130,6 +2125,7 @@ pub fn render_diff<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::diff::state::CursorLine;
     use crate::command::diff::{diff_algo::compute_side_by_side, types::FileStatus};
     use ratatui::backend::TestBackend;
 
@@ -2231,6 +2227,7 @@ mod tests {
                     panel: DiffPanelFocus::New,
                     start_line: 1,
                     end_line,
+                    cursor: CursorLine::New(1),
                 },
             );
             terminal

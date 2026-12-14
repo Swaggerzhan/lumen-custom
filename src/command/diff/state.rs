@@ -72,16 +72,32 @@ fn build_sidebar_visible_indices(
     visible
 }
 
-/// The focused hunk's line range on one side of the comparison.
+#[derive(Clone, Copy)]
+pub enum CursorLine {
+    New(usize),
+    Old(usize),
+}
+
+impl std::fmt::Display for CursorLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::New(line) => write!(f, "new L{line}"),
+            Self::Old(line) => write!(f, "old L{line}"),
+        }
+    }
+}
+
+/// The focused hunk and the independent reading position when the editor opened.
 #[derive(Clone, Copy)]
 pub struct AnnotationTarget {
     pub panel: DiffPanelFocus,
     pub start_line: usize,
     pub end_line: usize,
+    pub cursor: CursorLine,
 }
 
 impl AnnotationTarget {
-    fn line_range(panel: DiffPanelFocus, lines: &[DiffLine]) -> Option<Self> {
+    fn line_range(panel: DiffPanelFocus, lines: &[DiffLine], cursor: CursorLine) -> Option<Self> {
         let mut numbers = lines.iter().filter_map(|line| line.line_number(panel));
         let start_line = numbers.next()?;
         let end_line = numbers.next_back().unwrap_or(start_line);
@@ -89,6 +105,7 @@ impl AnnotationTarget {
             panel,
             start_line,
             end_line,
+            cursor,
         })
     }
 }
@@ -980,14 +997,20 @@ impl AppState {
         }
         self.ensure_cache();
         let start = *self.hunks_ref().get(index)?;
-        let rows = &self.side_by_side_ref()[start..];
+        let lines = self.side_by_side_ref();
+        let row = lines.get(self.viewport.cursor)?;
+        let cursor = row
+            .line_number(DiffPanelFocus::New)
+            .map(CursorLine::New)
+            .or_else(|| row.line_number(DiffPanelFocus::Old).map(CursorLine::Old))?;
+        let rows = &lines[start..];
         let end = rows
             .iter()
             .position(|row| matches!(row.change_type, ChangeType::Equal))
             .unwrap_or(rows.len());
         let hunk = &rows[..end];
-        AnnotationTarget::line_range(DiffPanelFocus::New, hunk)
-            .or_else(|| AnnotationTarget::line_range(DiffPanelFocus::Old, hunk))
+        AnnotationTarget::line_range(DiffPanelFocus::New, hunk, cursor)
+            .or_else(|| AnnotationTarget::line_range(DiffPanelFocus::Old, hunk, cursor))
     }
 
     /// Add a new annotation, returns its id
@@ -1066,7 +1089,7 @@ fn format_review<'a>(
             DiffPanelFocus::Old => &comparison.base,
             _ => &comparison.target,
         };
-        writeln!(result, " ({revision})").unwrap();
+        writeln!(result, " ({revision})\nCursor: {}", target.cursor).unwrap();
         result.push_str(content);
     }
     result
@@ -1168,6 +1191,7 @@ mod tests {
                 panel: DiffPanelFocus::New,
                 start_line: 21,
                 end_line: 23,
+                cursor: CursorLine::New(22),
             },
             "评论1\n第二行".into(),
             now,
@@ -1178,13 +1202,14 @@ mod tests {
                 panel: DiffPanelFocus::Old,
                 start_line: 5,
                 end_line: 5,
+                cursor: CursorLine::Old(5),
             },
             "trailing space ".into(),
             now,
         );
         assert_eq!(
             state.format_annotations_for_export(),
-            "Compare: 1511c0a -> working tree\n\nREADME.md:21-23 (working tree)\n评论1\n第二行\n\nrelease.sh:5 (1511c0a)\ntrailing space "
+            "Compare: 1511c0a -> working tree\n\nREADME.md:21-23 (working tree)\nCursor: new L22\n评论1\n第二行\n\nrelease.sh:5 (1511c0a)\nCursor: old L5\ntrailing space "
         );
     }
 
@@ -1203,10 +1228,11 @@ mod tests {
             panel: DiffPanelFocus::Old,
             start_line: 4,
             end_line: 6,
+            cursor: CursorLine::New(7),
         };
         assert_eq!(
             state.format_draft("other.txt", deleted, "只发这条\n第二行"),
-            "Compare: 1511c0a -> working tree\n\nother.txt:4-6 (1511c0a)\n只发这条\n第二行"
+            "Compare: 1511c0a -> working tree\n\nother.txt:4-6 (1511c0a)\nCursor: new L7\n只发这条\n第二行"
         );
         assert_eq!(state.format_annotations_for_export(), saved);
     }
@@ -1274,6 +1300,7 @@ mod tests {
                 panel: DiffPanelFocus::Old,
                 start_line: 2,
                 end_line: 3,
+                cursor: CursorLine::New(3),
             })
         ));
         state.move_cursor(1);
@@ -1285,6 +1312,7 @@ mod tests {
                 panel: DiffPanelFocus::New,
                 start_line: 3,
                 end_line: 3,
+                cursor: CursorLine::New(3),
             })
         ));
 
@@ -1300,6 +1328,18 @@ mod tests {
                 panel: DiffPanelFocus::New,
                 start_line: 3,
                 end_line: 3,
+                cursor: CursorLine::New(3),
+            })
+        ));
+        // The unpaired deletion belongs to the same new-side hunk.
+        state.move_cursor(1);
+        assert!(matches!(
+            state.annotation_target(),
+            Some(AnnotationTarget {
+                panel: DiffPanelFocus::New,
+                start_line: 3,
+                end_line: 3,
+                cursor: CursorLine::Old(6),
             })
         ));
         state.move_hunk(false);
@@ -1330,7 +1370,7 @@ mod tests {
         state.add_annotation("other.txt".into(), target, "ok".into(), now);
         assert_eq!(
             state.format_annotations_for_export(),
-            "Compare: 1511c0a -> working tree\n\ngone.txt:1 (1511c0a)\nwhy?\n\nCompare: abcdef0 -> 1234567\n\nother.txt:1 (1234567)\nok"
+            "Compare: 1511c0a -> working tree\n\ngone.txt:1 (1511c0a)\nCursor: old L1\nwhy?\n\nCompare: abcdef0 -> 1234567\n\nother.txt:1 (1234567)\nCursor: new L1\nok"
         );
     }
 }

@@ -136,9 +136,10 @@ esac
             keys(*seq)
         wait(f"{code} at row {row}", lambda _, cursor: cursor == {row: code})
 
-    def note(comment):
+    def note(comment, cursor):
         keys("i")
-        wait("editor", lambda text, _: "Enter save" in text)
+        wait(f"editor at {cursor}", lambda text, _: "Enter save" in text
+             and f"Cursor: {cursor}" in text)
         keys("-l", comment)
         wait("typed comment", lambda text, _: comment in text)
         keys("Enter")
@@ -169,7 +170,8 @@ esac
         keys("Enter")
         wait("new session picker", lambda text, _: "Enter send" in text and "缓存更新" in text)
         keys("j", "j", "Enter")
-        review = f"Compare: {base} -> working tree\n\n{cache_file}:1 (working tree)\n检查缓存\n请修改"
+        review = (f"Compare: {base} -> working tree\n\n{cache_file}:1 (working tree)\n"
+                  "Cursor: new L1\n检查缓存\n请修改")
         queued("ses_a0123456789", review, 1)
 
         keys("S")
@@ -220,19 +222,19 @@ esac
         wait("tree focus", lambda _, cursor: not cursor)
         at(11, "A-018A-018", "C-w", "l")
         at(40, "A-106A-106", "G")
-        note("review-insert")
+        note("review-insert", "new L106")
 
         at(1, "A-001A-001", "g", "g")
         at(2, "A-002", "n")
         # Drag over unchanged lines in the left gutter, outside the deletion.
         keys("-l", "\x1b[<0;35;5M\x1b[<32;35;6M\x1b[<0;35;6m")
         wait("copy selection tooltip", lambda text, _: " copy " in text)
-        note("review-delete")
+        note("review-delete", "new L2")
 
         saved = (
             f"Compare: {base} -> working tree\n\n"
-            "a.txt:5-6 (working tree)\nreview-insert\n\n"
-            f"a.txt:2-3 ({base})\nreview-delete"
+            "a.txt:5-6 (working tree)\nCursor: new L106\nreview-insert\n\n"
+            f"a.txt:2-3 ({base})\nCursor: new L2\nreview-delete"
         )
         keys("a")
         wait("saved annotations", lambda text, _: "Annotations" in text and "review-delete" in text)
@@ -263,7 +265,8 @@ esac
         wait("retry draft", lambda text, _: "fix-deletion" in text and "HTTP 503" not in text)
         (root / "reject").unlink()
         keys("Enter")
-        queued("ses_2", f"Compare: {base} -> working tree\n\na.txt:2-3 ({base})\nfix-deletion", 2)
+        queued("ses_2", f"Compare: {base} -> working tree\n\na.txt:2-3 ({base})\n"
+               "Cursor: new L2\nfix-deletion", 2)
         wait("draft removed", lambda text, _: "fix-deletion" not in text and "Enter send" not in text)
 
         keys("S")
@@ -282,9 +285,9 @@ esac
         at(9, "B-100", "G")
         at(1, "C-001", "C-w", "h", "j", "Enter")
         at(5, "C-040", *("j" * 39))
-        note("deleted-file")
+        note("deleted-file", "old L40")
 
-        saved += f"\n\nc.txt:1-99 ({base})\ndeleted-file"
+        saved += f"\n\nc.txt:1-99 ({base})\nCursor: old L40\ndeleted-file"
         keys("s")
         queued("ses_1", saved, 3)
         quit_and_check(saved + "\n")
