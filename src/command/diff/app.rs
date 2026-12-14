@@ -1868,7 +1868,7 @@ fn run_app_internal(
                                             },
                                             KeyBind {
                                                 key: "space f l",
-                                                description: "Find lines in New (Esc, then j/k)",
+                                                description: "Find in New (i insert, A prepend)",
                                             },
                                             KeyBind {
                                                 key: "ctrl+f",

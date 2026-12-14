@@ -1484,6 +1484,10 @@ fn handle_line_search_key(
     match (state.mode, key.code) {
         (LineInsert, KeyCode::Esc) => state.mode = LineNormal,
         (LineNormal, KeyCode::Char('i')) => state.mode = LineInsert,
+        (LineNormal, KeyCode::Char('A')) => {
+            state.query_cursor = 0;
+            state.mode = LineInsert;
+        }
         (LineNormal, KeyCode::Esc | KeyCode::Char('q')) => return Some(ModalResult::Dismissed),
         (LineInsert, KeyCode::Down) | (LineNormal, KeyCode::Char('j')) => state.move_down(visible),
         (LineInsert, KeyCode::Up) | (LineNormal, KeyCode::Char('k')) => state.move_up(visible),
@@ -1508,12 +1512,15 @@ fn render_line_prompt(frame: &mut Frame, area: Rect, state: &GlobalSearchState) 
     frame.render_widget(Line::styled("❯ ", ui.border_focused).bold(), prefix);
     frame.render_widget(counter, status);
 
-    let mut query = Line::styled(state.query.as_str(), ui.text_primary);
+    let (before, after) = state.query.split_at(state.query_cursor);
+    let mut query = Line::styled(before, ui.text_primary);
     if state.mode == GlobalSearchMode::LineInsert {
         query.push_span(Span::styled("▏", ui.border_focused));
     }
     if query.width() > usize::from(input.width) {
         query = query.right_aligned();
+    } else {
+        query.push_span(after);
     }
     frame.render_widget(query, input);
 }

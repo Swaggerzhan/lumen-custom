@@ -74,6 +74,8 @@ pub struct FileSnapshot {
 pub struct GlobalSearchState {
     pub mode: GlobalSearchMode,
     pub query: String,
+    /// UTF-8 byte offset of the next insertion, retained across mode switches.
+    pub query_cursor: usize,
     /// Full corpus, built once on modal open.
     pub entries: Vec<GlobalSearchEntry>,
     /// Filtered + scored results for the current query. Capped at MAX_RESULTS.
@@ -114,7 +116,7 @@ impl GlobalSearchState {
     /// for files the user only previews.
     pub fn lines(file_diffs: &[FileDiff], settings: &DiffViewSettings, cwd: &Path) -> Self {
         let mut state = Self {
-            mode: GlobalSearchMode::LineInsert,
+            mode: GlobalSearchMode::LineNormal,
             ..Self::default()
         };
         for (file_index, file) in file_diffs.iter().enumerate() {
@@ -322,17 +324,22 @@ impl GlobalSearchState {
     }
 
     pub fn push_char(&mut self, c: char) {
-        self.query.push(c);
+        self.query.insert(self.query_cursor, c);
+        self.query_cursor += c.len_utf8();
         self.refilter();
     }
 
     pub fn pop_char(&mut self) {
-        self.query.pop();
-        self.refilter();
+        if let Some((prev, _)) = self.query[..self.query_cursor].char_indices().next_back() {
+            self.query.remove(prev);
+            self.query_cursor = prev;
+            self.refilter();
+        }
     }
 
     pub fn clear_query(&mut self) {
         self.query.clear();
+        self.query_cursor = 0;
         self.refilter();
     }
 
@@ -342,6 +349,7 @@ impl GlobalSearchState {
     /// instead of paying for one refilter per removed char.
     pub fn erase_query_word(&mut self) {
         erase_word_backward(&mut self.query);
+        self.query_cursor = self.query.len();
         self.refilter();
     }
 

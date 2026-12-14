@@ -259,7 +259,10 @@ esac
                         and f"▌   {position} {code}" in text)
             wait(f"search result {code}, insert={insert}", matches)
 
-        keys("Space", "f", "l", "ijk")
+        keys("Space", "f", "l", "x")
+        wait("line search waits for a command", lambda text, _:
+             any("❯  " in line and "0/0" in line for line in text.splitlines()))
+        keys("i", "ijk")
         selected(1, "ijk-first")
         keys("Down", "C-p")
         selected(2, "ijk-second")
@@ -276,16 +279,23 @@ esac
         at(30, "A-032A-032", "Escape")
 
         # Enter from the sidebar selects the new file and focuses its reading cursor.
-        at(2, "ijk-second", "1", "Space", "f", "l", "ijk", "Down", "Enter")
-        keys("Space", "f", "l", "A-004")
+        at(2, "ijk-second", "1", "Space", "f", "l", "i", "ijk", "Down", "Enter")
+        keys("Space", "f", "l", "i", "004", "Escape")
+        wait("keep the query in command mode", lambda text, _: "❯ 004 " in text)
+        keys("A", "BSpace", "前", "BSpace", "A")
+        wait("prepend before the query", lambda text, _: "❯ A▏004" in text)
+        keys("Escape")
+        wait("keep the prefix", lambda text, _: "❯ A004 " in text)
+        keys("i", "-")
         wait("unchanged New line after deletions", lambda text, _:
-             "▸ ../a.txt: A-004" in text and "▌   2 A-004" in text and "A-002" not in text)
+             "❯ A-▏004" in text and "▸ ../a.txt: A-004" in text
+             and "▌   2 A-004" in text and "A-002" not in text)
         keys("Escape")
         wait("normal mode", lambda text, _: "❯ A-004 " in text)
         at(1, "A-004A-004", "Enter")
         at(2, "A-002", "C-w", "h", "Enter")
 
-        keys("Space", "f", "l", "A-002")
+        keys("Space", "f", "l", "A", "A-002")
         wait("removed line excluded", lambda text, _: "no matches" in text and "0/0" in text)
         keys("Enter", "Escape")
         wait("no jump without a match", lambda text, _: "❯ A-002 " in text)
