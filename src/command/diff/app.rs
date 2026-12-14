@@ -65,7 +65,7 @@ use super::git::{
 };
 use super::highlight;
 use super::opencode;
-use super::render::modal::{OpenCodeTask, OpenCodeUpdate};
+use super::render::modal::{OpenCodeTask, OpenCodeUpdate, SessionAction};
 use super::render::{
     render_diff, render_empty_state, truncate_path, FilePickerItem, GlobalSearchState, KeyBind,
     KeyBindSection, Modal, ModalContent, ModalFileStatus, ModalResult,
@@ -369,18 +369,41 @@ pub fn run_app_stacked(
     run_app_internal(options, None, review, Some(commits), backend)
 }
 
-fn pick_session(pending_review: Option<String>) -> Modal {
+fn pick_session(action: SessionAction) -> Modal {
     Modal::opencode_request(OpenCodeTask::LoadSessions, move || {
         Ok(OpenCodeUpdate::Sessions {
             sessions: opencode::list_sessions()?,
-            pending_review,
+            action,
         })
     })
 }
 
+fn open_session(
+    terminal: &mut Terminal<CrosstermBackend<impl Write>>,
+    mouse: bool,
+    session: Option<&opencode::Session>,
+) -> io::Result<Option<Modal>> {
+    let Some(session) = session else {
+        return Ok(Some(pick_session(SessionAction::Open)));
+    };
+
+    terminal.show_cursor()?;
+    leave_tui(terminal.backend_mut(), mouse)?;
+    let result = opencode::run_tui(&session.id);
+    enter_tui(terminal.backend_mut(), mouse)?;
+    terminal.clear()?;
+
+    let message = match result {
+        Ok(status) if status.success() => return Ok(None),
+        Ok(status) => format!("OpenCode failed ({status})"),
+        Err(error) => format!("Could not open OpenCode: {error}"),
+    };
+    Ok(Some(Modal::info("OpenCode", message)))
+}
+
 fn send_review(session: Option<&opencode::Session>, text: String) -> Modal {
     let Some(session) = session else {
-        return pick_session(Some(text));
+        return pick_session(SessionAction::Send(text));
     };
     let id = session.id.clone();
     Modal::opencode_request(OpenCodeTask::Send, move || {
@@ -478,13 +501,10 @@ fn run_app_internal(
     'main: loop {
         if let Some(result) = active_modal.as_ref().and_then(Modal::opencode_result) {
             active_modal = match result {
-                Ok(OpenCodeUpdate::Sessions {
-                    sessions,
-                    pending_review,
-                }) => Some(if sessions.is_empty() {
+                Ok(OpenCodeUpdate::Sessions { sessions, action }) => Some(if sessions.is_empty() {
                     Modal::info("OpenCode", "No sessions found for this project.")
                 } else {
-                    Modal::opencode_sessions(sessions, session.as_ref(), pending_review)
+                    Modal::opencode_sessions(sessions, session.as_ref(), action)
                 }),
                 Ok(OpenCodeUpdate::Queued) => {
                     // Keep an immediate draft open through selection and any errors.
@@ -882,11 +902,20 @@ fn run_app_internal(
                                 }
                                 ModalResult::SessionSelected {
                                     session: selected,
-                                    pending_review,
+                                    action,
                                 } => {
                                     session = Some(selected);
-                                    active_modal = pending_review
-                                        .map(|text| send_review(session.as_ref(), text));
+                                    active_modal = match action {
+                                        SessionAction::Select => None,
+                                        SessionAction::Open => open_session(
+                                            &mut terminal,
+                                            options.mouse,
+                                            session.as_ref(),
+                                        )?,
+                                        SessionAction::Send(text) => {
+                                            Some(send_review(session.as_ref(), text))
+                                        }
+                                    };
                                 }
                                 ModalResult::JumpToLine {
                                     file_index,
@@ -1591,7 +1620,12 @@ fn run_app_internal(
                         KeyCode::PageUp => {
                             state.viewport.scroll_by(-20, total_lines);
                         }
-                        KeyCode::Char(c @ ('m' | 'n')) if key.modifiers.is_empty() => {
+                        KeyCode::Char(c @ ('m' | 'M'))
+                            if matches!(
+                                key.modifiers,
+                                KeyModifiers::NONE | KeyModifiers::SHIFT
+                            ) =>
+                        {
                             state.move_hunk(c == 'm');
                         }
                         KeyCode::Char(c @ ('i' | 'I')) => {
@@ -1626,7 +1660,7 @@ fn run_app_internal(
                         }
                         KeyCode::Char('S') => {
                             queued_at = None;
-                            active_modal = Some(pick_session(None));
+                            active_modal = Some(pick_session(SessionAction::Select));
                         }
                         KeyCode::Char('s') if key.modifiers.is_empty() => {
                             queued_at = None;
@@ -1660,46 +1694,10 @@ fn run_app_internal(
                                 }
                             }
                         }
-                        KeyCode::Char('e') => {
-                            if !state.file_diffs.is_empty() {
-                                leave_tui(terminal.backend_mut(), options.mouse)?;
-
-                                let editor =
-                                    std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
-                                let filename =
-                                    state.file_diffs[state.current_file].filename.clone();
-
-                                let line_arg = if let Some(hunk_idx) = state.focused_hunk {
-                                    state.ensure_cache();
-                                    let side_by_side = state.side_by_side_ref();
-                                    let hunks = state.hunks_ref();
-                                    if let Some(&hunk_start) = hunks.get(hunk_idx) {
-                                        side_by_side.get(hunk_start).and_then(|dl| {
-                                            dl.new_line
-                                                .as_ref()
-                                                .map(|(n, _)| *n)
-                                                .or(dl.old_line.as_ref().map(|(n, _)| *n))
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
-
-                                let status = if let Some(line) = line_arg {
-                                    std::process::Command::new(&editor)
-                                        .arg(format!("+{}", line))
-                                        .arg(filename)
-                                        .status()
-                                } else {
-                                    std::process::Command::new(&editor).arg(filename).status()
-                                };
-                                let _ = status;
-
-                                enter_tui(terminal.backend_mut(), options.mouse)?;
-                                terminal.clear()?;
-                            }
+                        KeyCode::Char('e') if key.modifiers.is_empty() => {
+                            queued_at = None;
+                            active_modal =
+                                open_session(&mut terminal, options.mouse, session.as_ref())?;
                         }
                         KeyCode::Char('o') => {
                             if let Some(ref pr) = pr_info {
@@ -1728,6 +1726,13 @@ fn run_app_internal(
                             // Global telescope-style search across all files.
                             let gs = GlobalSearchState::build(&state.file_diffs, &state.settings);
                             active_modal = Some(Modal::global_search("Search", gs));
+                        }
+                        KeyCode::Char('n')
+                            if key.modifiers.is_empty() && state.search_state.has_query() =>
+                        {
+                            if let Some(line) = state.search_state.find_next() {
+                                state.viewport.move_to(line);
+                            }
                         }
                         KeyCode::Char('N') if state.search_state.has_query() => {
                             if let Some(line) = state.search_state.find_prev() {
@@ -1779,7 +1784,7 @@ fn run_app_internal(
                                             },
                                             KeyBind {
                                                 key: "e",
-                                                description: "Edit file (at hunk line if focused)",
+                                                description: "Enter OpenCode session (/exit to return)",
                                             },
                                             KeyBind {
                                                 key: "o",
@@ -1833,7 +1838,7 @@ fn run_app_internal(
                                                 description: "Scroll to top / bottom",
                                             },
                                             KeyBind {
-                                                key: "m / n",
+                                                key: "m / M",
                                                 description: "Focus next / previous hunk",
                                             },
                                             KeyBind {
@@ -1870,7 +1875,7 @@ fn run_app_internal(
                                                 description: "Global fuzzy search (all files, with preview)",
                                             },
                                             KeyBind {
-                                                key: "down",
+                                                key: "n or down",
                                                 description: "Next match (in-file)",
                                             },
                                             KeyBind {

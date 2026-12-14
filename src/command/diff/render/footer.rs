@@ -219,7 +219,7 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
                     Style::default().fg(t.ui.highlight).bg(bg),
                 ),
                 Span::styled(
-                    " ↑/↓ matches in diff ",
+                    " n/N or ↓/↑ matches ",
                     Style::default().fg(t.ui.text_muted).bg(bg),
                 ),
             ]

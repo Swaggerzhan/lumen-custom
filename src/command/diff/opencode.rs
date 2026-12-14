@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -48,6 +48,24 @@ pub(super) fn list_sessions() -> Result<Vec<Session>, String> {
     list_sessions_at(&directory, |path| {
         api_output(api_command(&directory, "get", path, None).output())
     })
+}
+
+pub(super) fn run_tui(session_id: &str) -> io::Result<ExitStatus> {
+    let mut command = Command::new("opencode");
+    command.args(["--session", session_id]);
+
+    // The interactive client must not write into Lumen's captured review output.
+    #[cfg(unix)]
+    {
+        use std::io::IsTerminal;
+        if !io::stdin().is_terminal() {
+            command.stdin(std::fs::File::open("/dev/tty")?);
+        }
+        if !io::stdout().is_terminal() {
+            command.stdout(std::fs::OpenOptions::new().write(true).open("/dev/tty")?);
+        }
+    }
+    command.status()
 }
 
 pub(super) fn send_annotations(session_id: &str, text: &str) -> Result<(), String> {

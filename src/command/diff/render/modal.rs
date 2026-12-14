@@ -40,10 +40,18 @@ pub enum FileStatus {
     Deleted,
 }
 
+#[derive(Clone, Default)]
+pub enum SessionAction {
+    #[default]
+    Select,
+    Open,
+    Send(String),
+}
+
 pub enum OpenCodeUpdate {
     Sessions {
         sessions: Vec<Session>,
-        pending_review: Option<String>,
+        action: SessionAction,
     },
     Queued,
 }
@@ -63,7 +71,7 @@ pub enum ModalContent {
     OpenCodeSessions {
         sessions: Vec<Session>,
         selected: usize,
-        pending_review: Option<String>,
+        action: SessionAction,
     },
     KeyBindings {
         title: String,
@@ -103,7 +111,7 @@ pub enum ModalResult {
     Dismissed,
     SessionSelected {
         session: Session,
-        pending_review: Option<String>,
+        action: SessionAction,
     },
     FileSelected(usize),
     /// User picked a result in the global search; jump to that file + line
@@ -158,7 +166,7 @@ impl Modal {
     pub fn opencode_sessions(
         sessions: Vec<Session>,
         current: Option<&Session>,
-        pending_review: Option<String>,
+        action: SessionAction,
     ) -> Self {
         let selected = current
             .and_then(|active| sessions.iter().position(|s| s.id == active.id))
@@ -167,7 +175,7 @@ impl Modal {
             content: ModalContent::OpenCodeSessions {
                 sessions,
                 selected,
-                pending_review,
+                action,
             },
         }
     }
@@ -310,15 +318,9 @@ impl Modal {
             ModalContent::OpenCodeSessions {
                 sessions,
                 selected,
-                pending_review,
+                action,
             } => {
-                self.render_sessions(
-                    frame,
-                    modal_area,
-                    sessions,
-                    *selected,
-                    pending_review.is_some(),
-                );
+                self.render_sessions(frame, modal_area, sessions, *selected, action);
             }
             ModalContent::KeyBindings { title, sections, scroll, content_height } => {
                 self.render_keybindings(frame, modal_area, title, sections, *scroll, *content_height);
@@ -512,19 +514,22 @@ impl Modal {
         area: Rect,
         sessions: &[Session],
         selected: usize,
-        send_on_enter: bool,
+        action: &SessionAction,
     ) {
         let t = theme::get();
-        let (title, hint) = if send_on_enter {
-            (
+        let (title, hint) = match action {
+            SessionAction::Send(_) => (
                 " Send review to OpenCode ",
                 " j/k select · Enter send · Esc cancel ",
-            )
-        } else {
-            (
+            ),
+            SessionAction::Open => (
+                " Choose OpenCode session ",
+                " j/k select · Enter open · Esc cancel ",
+            ),
+            SessionAction::Select => (
                 " OpenCode sessions ",
                 " j/k select · Enter use session · Esc cancel ",
-            )
+            ),
         };
         let block = Block::default()
             .title(title)
@@ -1095,7 +1100,7 @@ impl Modal {
             ModalContent::OpenCodeSessions {
                 sessions,
                 selected,
-                pending_review,
+                action,
             } => match key.code {
                 KeyCode::Down | KeyCode::Char('j') => {
                     if *selected < sessions.len().saturating_sub(1) {
@@ -1111,7 +1116,7 @@ impl Modal {
                     let session = sessions.get(*selected)?.clone();
                     Some(ModalResult::SessionSelected {
                         session,
-                        pending_review: pending_review.take(),
+                        action: std::mem::take(action),
                     })
                 }
                 _ => None,
@@ -2131,12 +2136,13 @@ mod tests {
 
     #[test]
     fn first_send_carries_the_review_to_the_selected_session() {
-        let mut modal = Modal::opencode_sessions(sessions(), None, Some("review".into()));
+        let mut modal =
+            Modal::opencode_sessions(sessions(), None, SessionAction::Send("review".into()));
         let mut press = |key| modal.handle_input(KeyEvent::new(key, KeyModifiers::NONE), 24);
         assert!(press(KeyCode::Down).is_none());
         assert!(matches!(
             press(KeyCode::Enter),
-            Some(ModalResult::SessionSelected { session, pending_review: Some(text) })
+            Some(ModalResult::SessionSelected { session, action: SessionAction::Send(text) })
                 if session.id == "ses_second" && text == "review"
         ));
     }
@@ -2144,11 +2150,11 @@ mod tests {
     #[test]
     fn session_picker_preselects_the_current_id_without_sending() {
         let current = &sessions()[1];
-        let mut modal = Modal::opencode_sessions(sessions(), Some(current), None);
+        let mut modal = Modal::opencode_sessions(sessions(), Some(current), SessionAction::Select);
         let mut press = |key| modal.handle_input(KeyEvent::new(key, KeyModifiers::NONE), 24);
         assert!(matches!(
             press(KeyCode::Enter),
-            Some(ModalResult::SessionSelected { session, pending_review: None })
+            Some(ModalResult::SessionSelected { session, action: SessionAction::Select })
                 if session.id == "ses_second"
         ));
         assert!(matches!(press(KeyCode::Esc), Some(ModalResult::Dismissed)));

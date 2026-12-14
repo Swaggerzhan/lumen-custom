@@ -45,6 +45,15 @@ def check_diff(binary, root):
     opencode = root / "opencode"
     opencode.write_text(r"""#!/bin/sh
 set -eu
+if test "$1" = --session; then
+    test "$#" -eq 2
+    test -t 0
+    test -t 1
+    printf 'OpenCode TUI: %s\n' "$2"
+    IFS= read -r command
+    test "$command" = /exit || exit 7
+    exit 0
+fi
 test "$1" = api
 case "$2:$3" in
     get:/api/location*) echo '{"project":{"id":"fork","directory":"/test-root"}}' ;;
@@ -155,6 +164,34 @@ esac
             count, f"/api/session/{session}/prompt", expected
         ):
             raise AssertionError(f"Unexpected prompts: {lines}")
+
+    def leave_opencode(session, command="/exit"):
+        wait(f"OpenCode TUI for {session}", lambda text, _: f"OpenCode TUI: {session}" in text)
+        assert run(*tmux, "display-message", "-pt", "review", "#{mouse_any_flag}").strip() == "0"
+        keys(command, "Enter")
+
+    def check_open_session():
+        start("a.txt")
+        at(2, "A-002")
+        at(30, "A-032A-032", *("j" * 32))
+        keys("e")
+        wait("open session picker", lambda text, _: "Enter open" in text)
+        keys("Escape")
+        wait("cancelled open", lambda text, cur: "Enter open" not in text
+             and "S: [" not in text and cur == {30: "A-032A-032"})
+        keys("e")
+        wait("open session picker", lambda text, _: "Enter open" in text)
+        keys("j", "j", "Enter")
+        leave_opencode("ses_a0123456789")
+        wait("same cursor and selected session", lambda text, cur:
+             "S: [23456789] 缓存更新" in text and cur == {30: "A-032A-032"})
+        assert run(*tmux, "display-message", "-pt", "review", "#{mouse_any_flag}").strip() == "0"
+
+        keys("e")
+        leave_opencode("ses_a0123456789", "fail")
+        wait("OpenCode exit error", lambda text, _: "exit status: 7" in text)
+        at(30, "A-033A-033", "Enter", "j")
+        quit_and_check("")
 
     def check_immediate_review():
         # A fresh invocation must not reuse the previous invocation's session.
@@ -267,7 +304,18 @@ esac
         at(7, "added-1", "m")
         at(8, "added-2", "j")
         at(14, "A-012changed-12", "m")
-        at(7, "added-1", "n")
+        at(7, "added-1", "M")
+        at(8, "added-2", "n", "j")  # No search: n must not change hunks.
+
+        at(14, "A-012changed-12", "/", "changed", "Enter")
+        at(15, "A-013changed-13", "n")
+        at(14, "A-012changed-12", "N")
+        at(15, "A-013changed-13", "Up")
+        at(14, "A-012changed-12", "Down")
+        at(2, "A-002", "M")  # Search moves the cursor, not the focused hunk.
+        at(7, "added-1", "m")
+        keys("Escape")
+        wait("search cleared", lambda text, _: "(2/3 hunks)" in text)
 
         # 40 rows of code: stay still on rows 11–30, then scroll by one.
         at(1, "A-001A-001", "g", "g")
@@ -283,7 +331,7 @@ esac
         note("review-insert", "new L106")
 
         at(1, "A-001A-001", "g", "g")
-        at(2, "A-002", "n")
+        at(2, "A-002", "M")
         # Drag over unchanged lines in the left gutter, outside the deletion.
         keys("-l", "\x1b[<0;35;5M\x1b[<32;35;6M\x1b[<0;35;6m")
         wait("copy selection tooltip", lambda text, _: " copy " in text)
@@ -311,6 +359,10 @@ esac
         wait("batch picker", lambda text, _: "Alpha" in text and "Beta" in text)
         keys("j", "Enter")
         queued("ses_2", saved, 1)
+        keys("e")
+        leave_opencode("ses_2")
+        wait("return to review", lambda text, _: "S: [ses_2] Beta" in text)
+        assert run(*tmux, "display-message", "-pt", "review", "#{mouse_any_flag}").strip() == "1"
 
         # Sending just the draft reuses Beta. A failed request must not lose the draft.
         (root / "reject").touch()
@@ -349,6 +401,8 @@ esac
         keys("s")
         queued("ses_1", saved, 3)
         quit_and_check(saved + "\n")
+        check_open_session()
+        assert len(prompts.read_text().splitlines()) == 3
         check_immediate_review()
         check_line_search()
     finally:
