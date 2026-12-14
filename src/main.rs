@@ -133,6 +133,7 @@ async fn run() -> Result<(), LumenError> {
             focus,
             origin,
             wrap,
+            mouse,
         } => {
             let options = command::diff::DiffOptions {
                 reference,
@@ -145,6 +146,7 @@ async fn run() -> Result<(), LumenError> {
                 focus,
                 origin,
                 wrap: wrap || config.wrap.unwrap_or(false),
+                mouse,
             };
             command::diff::run_diff_ui(options, backend.as_ref())?;
         }

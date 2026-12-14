@@ -147,6 +147,10 @@ pub enum Commands {
         /// Soft-wrap long diff lines instead of scrolling horizontally
         #[arg(long)]
         wrap: bool,
+
+        /// Capture mouse input instead of using native terminal selection
+        #[arg(long)]
+        mouse: bool,
     },
     /// Interactively configure Lumen (provider, API key)
     Configure,

@@ -557,6 +557,10 @@ impl JjBackend {
 }
 
 impl VcsBackend for JjBackend {
+    fn workdir(&self) -> Option<&Path> {
+        Some(self.workspace.workspace_root())
+    }
+
     fn get_commit(&self, reference: &str) -> Result<CommitInfo, VcsError> {
         let reference = reference.trim();
 

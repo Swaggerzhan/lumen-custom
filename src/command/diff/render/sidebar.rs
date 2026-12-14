@@ -19,7 +19,6 @@ pub fn render_sidebar(
     sidebar_selected: usize,
     sidebar_scroll: usize,
     sidebar_h_scroll: u16,
-    viewed_files: &HashSet<usize>,
     is_focused: bool,
     total_files: usize,
     total_added: usize,
@@ -33,25 +32,11 @@ pub fn render_sidebar(
         .enumerate()
         .map(|(i, item_idx)| {
             let item = &sidebar_items[*item_idx];
-            let (prefix, status_symbol, status_color, name, is_current_file, is_viewed) = match item
-            {
+            let (prefix, status_symbol, status_color, name, is_current_file) = match item {
                 SidebarItem::Directory {
                     name, path, depth, ..
                 } => {
                     let indent = "  ".repeat(*depth);
-                    let all_children_viewed = sidebar_items.iter().all(|child| {
-                        if let SidebarItem::File {
-                            path: file_path,
-                            file_index,
-                            ..
-                        } = child
-                        {
-                            if file_path.starts_with(&format!("{}/", path)) {
-                                return viewed_files.contains(file_index);
-                            }
-                        }
-                        true
-                    });
                     let has_children = sidebar_items.iter().any(|child| {
                         if let SidebarItem::File {
                             path: file_path, ..
@@ -62,11 +47,6 @@ pub fn render_sidebar(
                             false
                         }
                     });
-                    let marker = if has_children && all_children_viewed {
-                        "✓ "
-                    } else {
-                        "  "
-                    };
                     let status_symbol = if has_children {
                         if collapsed_dirs.contains(path) {
                             "▶"
@@ -77,12 +57,11 @@ pub fn render_sidebar(
                         " "
                     };
                     (
-                        format!("{}{}", indent, marker),
+                        indent,
                         status_symbol.to_string(),
                         None,
                         format!(" {}", name),
                         false,
-                        all_children_viewed && has_children,
                     )
                 }
                 SidebarItem::File {
@@ -93,8 +72,6 @@ pub fn render_sidebar(
                     ..
                 } => {
                     let indent = "  ".repeat(*depth);
-                    let viewed = viewed_files.contains(file_index);
-                    let marker = if viewed { "✓ " } else { "  " };
                     let status_color = match status {
                         FileStatus::Modified => Some(t.ui.status_modified),
                         FileStatus::Added => Some(t.ui.status_added),
@@ -102,12 +79,11 @@ pub fn render_sidebar(
                     };
                     let status_symbol = status.symbol().to_string();
                     (
-                        format!("{}{}", indent, marker),
+                        indent,
                         status_symbol,
                         status_color,
                         format!(" {}", name),
                         *file_index == current_file,
-                        viewed,
                     )
                 }
             };
@@ -121,8 +97,6 @@ pub fn render_sidebar(
                 })
             } else if is_current_file {
                 Style::default().fg(t.ui.highlight)
-            } else if is_viewed {
-                Style::default().fg(t.ui.viewed)
             } else {
                 Style::default()
             };

@@ -100,10 +100,11 @@ esac
     # Use a private server, so the test never sends keys to the user's tmux.
     tmux = ["tmux", "-u", "-f", "/dev/null", "-S", str(root / "socket")]
 
-    def start(focus):
-        command = 'exec "$1" diff --wrap --focus "$2" > "$3"'
+    def start(focus, cwd=repo, *, mouse=False):
+        mouse_flag = "--mouse" if mouse else ""
+        command = f'exec "$1" diff --wrap {mouse_flag} --focus "$2" > "$3"'
         run(*tmux, "new-session", "-d", "-s", "review", "-x", "120", "-y", "43",
-            "-c", str(repo), "/bin/sh", "-c", command, "sh", str(binary), focus, str(output))
+            "-c", str(cwd), "/bin/sh", "-c", command, "sh", str(binary), focus, str(output))
 
     def keys(*seq):
         run(*tmux, "send-keys", "-t", "review", *seq)
@@ -204,9 +205,63 @@ esac
         if len(prompts.read_text().splitlines()) != 1:
             raise AssertionError("Immediate comment sent more than once")
 
-    try:
-        start("a.txt")
+    def check_line_search():
+        folder = repo / "src"
+        folder.mkdir()
+        write("src/task.txt", ["ijk-first", "ijk-second", "ijk-third"])
+        start("a.txt", folder)
         at(2, "A-002")
+        assert run(*tmux, "display-message", "-pt", "review", "#{mouse_any_flag}").strip() == "0"
+        at(30, "A-032A-032", *("j" * 32))
+
+        def selected(position, code, insert=True):
+            def matches(text, _):
+                prompt = next((line for line in text.splitlines() if "❯ ijk" in line), "")
+                return (f"{position}/3" in prompt and ("ijk▏" in prompt) == insert
+                        and f"▸ task.txt: {code}" in text
+                        and f"▌   {position} {code}" in text)
+            wait(f"search result {code}, insert={insert}", matches)
+
+        keys("Space", "f", "l", "ijk")
+        selected(1, "ijk-first")
+        keys("Down", "C-p")
+        selected(2, "ijk-second")
+        keys("Up", "C-n")
+        selected(1, "ijk-first")
+        keys("Escape")
+        selected(1, "ijk-first", False)
+        keys("j", "j", "k")
+        selected(2, "ijk-second", False)
+        keys("i")
+        selected(2, "ijk-second")
+        keys("Escape")
+        selected(2, "ijk-second", False)
+        at(30, "A-032A-032", "Escape")
+
+        # Enter from the sidebar selects the new file and focuses its reading cursor.
+        at(2, "ijk-second", "1", "Space", "f", "l", "ijk", "Down", "Enter")
+        keys("Space", "f", "l", "A-004")
+        wait("unchanged New line after deletions", lambda text, _:
+             "▸ ../a.txt: A-004" in text and "▌   2 A-004" in text and "A-002" not in text)
+        keys("Escape")
+        wait("normal mode", lambda text, _: "❯ A-004 " in text)
+        at(1, "A-004A-004", "Enter")
+        at(2, "A-002", "C-w", "h", "Enter")
+
+        keys("Space", "f", "l", "A-002")
+        wait("removed line excluded", lambda text, _: "no matches" in text and "0/0" in text)
+        keys("Enter", "Escape")
+        wait("no jump without a match", lambda text, _: "❯ A-002 " in text)
+        at(2, "A-002", "q")
+        keys("C-f", "A-002")
+        wait("Ctrl+F still finds Old lines", lambda text, _: "a.txt:2  A-002" in text)
+        at(1, "A-002", "Enter")
+        quit_and_check("")
+
+    try:
+        start("a.txt", mouse=True)
+        at(2, "A-002")
+        assert run(*tmux, "display-message", "-pt", "review", "#{mouse_any_flag}").strip() == "1"
         at(3, "A-003", "j")
         at(4, "A-004A-004", "j")
         at(7, "added-1", "m")
@@ -295,6 +350,7 @@ esac
         queued("ses_1", saved, 3)
         quit_and_check(saved + "\n")
         check_immediate_review()
+        check_line_search()
     finally:
         run(*tmux, "kill-server", check=False)
 
@@ -308,4 +364,4 @@ if __name__ == "__main__":
         parser.error(f"Not executable: {binary}. Build with cargo build --release first.")
     with tempfile.TemporaryDirectory(prefix="lumen-cursor-") as tmp:
         check_diff(binary, Path(tmp))
-    print("PASS: diff cursor, scrolling, focus, review export, OpenCode sessions and delivery")
+    print("PASS: diff cursor, scrolling, focus, line search, review export, OpenCode sessions and delivery")

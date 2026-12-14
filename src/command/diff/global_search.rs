@@ -1,12 +1,13 @@
 //! Telescope-style global search across all files in the diff.
 //!
-//! Indexes every side-by-side line in every file once when the modal opens,
-//! then re-filters with a nucleo-matcher fuzzy score on each keystroke.
+//! Indexes the comparison or just its New side when the modal opens, then
+//! re-filters with nucleo-matcher on each keystroke.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::Path;
 
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
 
 use super::diff_algo::compute_side_by_side;
@@ -18,24 +19,24 @@ use super::types::{ChangeType, DiffLine, DiffViewSettings, FileDiff};
 /// Maximum number of results shown in the list. Above this, the user should narrow the query.
 const MAX_RESULTS: usize = 500;
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum GlobalSearchMode {
+    #[default]
+    Diff,
+    LineInsert,
+    LineNormal,
+}
+
 /// One searchable line in the global index.
 #[derive(Clone)]
 pub struct GlobalSearchEntry {
     pub file_index: usize,
-    /// Index into the file's side-by-side rows.
-    pub sbs_line_index: usize,
     pub panel: MatchPanel,
-    /// 1-based line number from the original file (for display).
+    /// 1-based file line, resolved to an aligned diff row only on jump.
     pub line_no: usize,
-    /// The line text itself, used both for matching and for the preview snippet.
-    #[allow(dead_code)]
-    pub text: String,
     /// What kind of change this line represents (drives the gutter color).
     pub change: LineChange,
-    /// Short filename (display only).
-    pub filename: String,
-    /// Combined haystack: "filename:lineno  text". Built once at index time.
-    /// Public for the renderer so it can highlight matched chars by index.
+    /// Ctrl+F matches "filename:lineno  text"; line search matches only text.
     pub haystack: String,
 }
 
@@ -69,14 +70,15 @@ pub struct FileSnapshot {
     pub tab_width: usize,
 }
 
+#[derive(Default)]
 pub struct GlobalSearchState {
+    pub mode: GlobalSearchMode,
     pub query: String,
     /// Full corpus, built once on modal open.
     pub entries: Vec<GlobalSearchEntry>,
     /// Filtered + scored results for the current query. Capped at MAX_RESULTS.
     pub results: Vec<ScoredResult>,
-    /// Currently highlighted row in `results`. Set by arrow-key navigation
-    /// only — mouse wheel scrolls the list view without touching this.
+    /// Currently highlighted row in `results`.
     pub selected: usize,
     /// Vertical scroll offset into the results list. Adjusted by mouse wheel
     /// directly, and auto-adjusted by selection moves to keep the cursor
@@ -108,6 +110,39 @@ pub struct GlobalSearchState {
 }
 
 impl GlobalSearchState {
+    /// Index the New snapshots directly. No diff or word alignment is needed
+    /// for files the user only previews.
+    pub fn lines(file_diffs: &[FileDiff], settings: &DiffViewSettings, cwd: &Path) -> Self {
+        let mut state = Self {
+            mode: GlobalSearchMode::LineInsert,
+            ..Self::default()
+        };
+        for (file_index, file) in file_diffs.iter().enumerate() {
+            state.files.push(FileSnapshot {
+                filename: relative_filename(&file.filename, cwd),
+                old: String::new(),
+                new: file.new_content.clone(),
+                tab_width: settings.tab_width,
+            });
+            if file.is_binary {
+                continue;
+            }
+            for (i, line) in file.new_content.lines().enumerate() {
+                let text = line.trim();
+                if !text.is_empty() {
+                    state.entries.push(GlobalSearchEntry {
+                        file_index,
+                        panel: MatchPanel::New,
+                        line_no: i + 1,
+                        change: LineChange::Equal,
+                        haystack: text.to_owned(),
+                    });
+                }
+            }
+        }
+        state
+    }
+
     /// Build the full index from all file diffs. This is the expensive step;
     /// call once when the modal opens.
     pub fn build(file_diffs: &[FileDiff], settings: &DiffViewSettings) -> Self {
@@ -133,11 +168,7 @@ impl GlobalSearchState {
             let sbs =
                 compute_side_by_side(&file.old_content, &file.new_content, settings.tab_width);
 
-            // Full relative path from project root — git already emits diff
-            // filenames as project-relative, so no further work needed.
-            let filename_short = file.filename.clone();
-
-            for (sbs_idx, line) in sbs.iter().enumerate() {
+            for line in &sbs {
                 let change = match line.change_type {
                     ChangeType::Equal => LineChange::Equal,
                     ChangeType::Delete => LineChange::Removed,
@@ -161,15 +192,12 @@ impl GlobalSearchState {
                     if text.trim().is_empty() {
                         return;
                     }
-                    let haystack = format!("{}:{}  {}", filename_short, ln, text);
+                    let haystack = format!("{}:{}  {}", file.filename, ln, text);
                     entries.push(GlobalSearchEntry {
                         file_index: file_idx,
-                        sbs_line_index: sbs_idx,
                         panel,
                         line_no: ln,
-                        text: text.to_string(),
                         change,
-                        filename: filename_short.clone(),
                         haystack,
                     });
                 };
@@ -192,18 +220,10 @@ impl GlobalSearchState {
         }
 
         Self {
-            query: String::new(),
             entries,
-            results: Vec::new(),
-            selected: 0,
-            list_scroll: 0,
-            list_scroll_x: 0,
-            preview_scroll_y: 0,
-            preview_scroll_x: 0,
             files,
-            highlighter_cache: RefCell::new(HashMap::new()),
             sbs_cache: RefCell::new(sbs_cache),
-            matcher: None,
+            ..Self::default()
         }
     }
 
@@ -402,7 +422,23 @@ impl GlobalSearchState {
             return;
         }
 
-        let pattern = Pattern::parse(&self.query, CaseMatching::Smart, Normalization::Smart);
+        let pattern = match self.mode {
+            GlobalSearchMode::Diff => {
+                Pattern::parse(&self.query, CaseMatching::Smart, Normalization::Smart)
+            }
+            _ => {
+                // Keep spaces and punctuation in one contiguous code fragment.
+                let mut pattern = Pattern::default();
+                pattern.atoms.push(Atom::new(
+                    &self.query,
+                    CaseMatching::Smart,
+                    Normalization::Smart,
+                    AtomKind::Substring,
+                    false,
+                ));
+                pattern
+            }
+        };
         // Reuse the matcher across keystrokes — `Matcher::new` allocates
         // internal scratch slabs we'd rather not re-pay every refilter. Take
         // it out so we can hold `&mut matcher` while also writing self.results
@@ -447,6 +483,94 @@ impl GlobalSearchState {
         scored.sort_by(cmp);
         self.results = scored;
         self.matcher = Some(matcher);
+    }
+}
+
+/// Both paths are relative to the repository root. Work lexically so this
+/// also works for revisions whose files do not exist in the working tree.
+fn relative_filename(filename: &str, cwd: &Path) -> String {
+    for (up, ancestor) in cwd.ancestors().enumerate() {
+        if let Ok(rest) = Path::new(filename).strip_prefix(ancestor) {
+            return format!("{}{}", "../".repeat(up), rest.display());
+        }
+    }
+    filename.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::diff::types::FileStatus;
+
+    #[test]
+    fn line_search_matches_only_new_text_and_keeps_file_coordinates() {
+        let files = [
+            FileDiff {
+                filename: "binary".into(),
+                old_content: String::new(),
+                new_content: "run_task\0".into(),
+                status: FileStatus::Added,
+                is_binary: true,
+            },
+            FileDiff {
+                filename: "src/path_only.rs".into(),
+                old_content: "removed\nreplaced\n\n  run_task();\n".into(),
+                new_content: "fresh\n\n  run_task();\n".into(),
+                status: FileStatus::Modified,
+                is_binary: false,
+            },
+        ];
+        let settings = DiffViewSettings::default();
+        let mut search = GlobalSearchState::lines(&files, &settings, Path::new("src"));
+        assert_eq!(search.total_indexed(), 2);
+        assert_eq!(search.files[1].filename, "path_only.rs");
+        for query in ["removed", "replaced", "path_only", "3", "rtsk"] {
+            search.query = query.into();
+            search.refilter();
+            assert_eq!(search.result_count(), 0, "{query}");
+        }
+        search.query = "task".into();
+        search.refilter();
+        let entry = search.current_entry().unwrap();
+        assert_eq!(
+            (entry.file_index, entry.line_no, entry.panel),
+            (1, 3, MatchPanel::New)
+        );
+        assert_eq!(entry.haystack, "run_task();");
+
+        let mut diff = GlobalSearchState::build(&files, &settings);
+        diff.query = "path_only removed".into();
+        diff.refilter();
+        assert_eq!(diff.current_entry().unwrap().panel, MatchPanel::Old);
+    }
+
+    #[test]
+    fn line_search_requires_a_contiguous_fragment_but_ctrl_f_remains_fuzzy() {
+        let files = [FileDiff {
+            filename: "a.rs".into(),
+            old_content: String::new(),
+            new_content: "let d = doy;\nadd(x);\n".into(),
+            status: FileStatus::Added,
+            is_binary: false,
+        }];
+        let settings = DiffViewSettings::default();
+        let mut search = GlobalSearchState::lines(&files, &settings, Path::new(""));
+        search.query = "dd".into();
+        search.refilter();
+        assert_eq!(search.result_count(), 1);
+        assert_eq!(search.current_entry().unwrap().line_no, 2);
+        assert_eq!(search.results[0].match_indices, [1, 2]);
+        search.query = "d doy".into();
+        search.refilter();
+        assert_eq!(search.result_count(), 0);
+        search.query = "d = d".into();
+        search.refilter();
+        assert_eq!(search.current_entry().unwrap().line_no, 1);
+
+        let mut diff = GlobalSearchState::build(&files, &settings);
+        diff.query = "dd".into();
+        diff.refilter();
+        assert_eq!(diff.result_count(), 2);
     }
 }
 

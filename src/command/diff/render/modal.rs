@@ -6,12 +6,13 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 
-use crate::command::diff::global_search::{GlobalSearchState, LineChange};
+use crate::command::diff::global_search::{GlobalSearchMode, GlobalSearchState, LineChange};
 use crate::command::diff::opencode::Session;
 use crate::command::diff::render::diff_view::expand_tabs_in_spans;
 use crate::command::diff::search::MatchPanel;
 use crate::command::diff::state::Annotation;
 use crate::command::diff::theme;
+use crate::command::diff::types::{expand_tabs, DiffPanelFocus};
 
 #[derive(Clone)]
 pub struct KeyBind {
@@ -30,7 +31,6 @@ pub struct FilePickerItem {
     pub name: String,
     pub file_index: usize,
     pub status: FileStatus,
-    pub viewed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -110,8 +110,9 @@ pub enum ModalResult {
     /// and pin the line to the top of the content area.
     JumpToLine {
         file_index: usize,
-        sbs_line_index: usize,
-        panel: MatchPanel,
+        line_no: usize,
+        panel: DiffPanelFocus,
+        focus_diff: bool,
     },
     AnnotationJump { annotation_id: u64 },
     AnnotationEdit { annotation_id: u64 },
@@ -229,8 +230,15 @@ impl Modal {
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
 
-        // GlobalSearch takes the full screen with its own two-pane layout.
         if let ModalContent::GlobalSearch { title, state } = &self.content {
+            let area = if state.mode == GlobalSearchMode::Diff {
+                area
+            } else {
+                area.inner(Margin::new(
+                    area.width / 20,
+                    line_search_margin(area.height),
+                ))
+            };
             frame.render_widget(Clear, area);
             self.render_global_search(frame, area, title, state);
             return;
@@ -355,23 +363,17 @@ impl Modal {
     ) {
         let t = theme::get();
 
-        use ratatui::layout::{Constraint, Direction, Layout};
         use ratatui::widgets::BorderType;
 
-        // Telescope-style: two separate rounded-bordered panes side-by-side.
-        // No outer wrapping border and no hint footer — the keybindings are
-        // self-explanatory enough that the footer was just noise.
-        let panes_area = area;
-
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(panes_area);
+        let lines = state.mode != GlobalSearchMode::Diff;
+        let cols = Layout::horizontal([Constraint::Percentage(50); 2]).split(area);
 
         // ── Left: results pane (prompt + list) ────────────────────────────────
         let count = state.result_count();
         let total = state.total_indexed();
-        let results_title = if state.query.is_empty() {
+        let results_title = if lines {
+            format!(" {title} ")
+        } else if state.query.is_empty() {
             format!(" {} · {} lines ", title, total)
         } else {
             format!(" {} · {}/{} ", title, count, total)
@@ -379,51 +381,56 @@ impl Modal {
         let results_block = Block::default()
             .title(results_title)
             .title_style(Style::default().fg(t.ui.text_secondary))
-            .borders(Borders::ALL)
+            .style(Style::default().bg(t.ui.bg))
+            .borders(if lines {
+                Borders::LEFT | Borders::TOP | Borders::BOTTOM
+            } else {
+                Borders::ALL
+            })
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(t.ui.border_focused));
         let results_inner = results_block.inner(cols[0]);
         frame.render_widget(results_block, cols[0]);
 
-        let left_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1), // prompt
-                Constraint::Length(1), // separator
-                Constraint::Min(1),    // list
+        let [prompt, separator, list_area] = if lines {
+            let [list, sep, input] = Layout::vertical([
+                Constraint::Min(0),
+                Constraint::Length(1),
+                Constraint::Length(1),
             ])
-            .split(results_inner);
+            .areas(results_inner);
+            [input, sep, list]
+        } else {
+            Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .areas(results_inner)
+        };
+        if lines {
+            render_line_prompt(frame, prompt, state);
+        } else {
+            let prompt_line = Line::from(vec![
+                Span::styled("❯ ", Style::default().fg(t.ui.border_focused).bold()),
+                Span::styled(&state.query, Style::default().fg(t.ui.text_primary)),
+                Span::styled("█", Style::default().fg(t.ui.border_focused)),
+            ]);
+            frame.render_widget(Paragraph::new(prompt_line), prompt);
+        }
 
-        // Prompt line — `❯ query_`
-        let prompt_line = Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(t.ui.border_focused).bold()),
-            Span::styled(&state.query, Style::default().fg(t.ui.text_primary)),
-            Span::styled("█", Style::default().fg(t.ui.border_focused)),
-        ]);
-        frame.render_widget(Paragraph::new(prompt_line), left_rows[0]);
-
-        // Thin separator under the prompt
-        let sep = "─".repeat(left_rows[1].width as usize);
+        let sep = "─".repeat(separator.width as usize);
         frame.render_widget(
             Paragraph::new(Span::styled(sep, Style::default().fg(t.ui.border_unfocused))),
-            left_rows[1],
+            separator,
         );
 
-        // Result list. The state owns its scroll position now — render just
-        // reads it. Mouse-wheel changes list_scroll directly (no auto-correct);
-        // arrow keys also auto-scroll to keep the selection visible.
-        let list_area = left_rows[2];
         let visible = list_area.height as usize;
-        // SAFETY of mutation here: we mutate a Box<GlobalSearchState> inside a
-        // &self render path. ratatui's Frame doesn't let us hold &mut state at
-        // this point, so we work around by going through interior-mutability —
-        // but `last_visible_rows` is plain field. Skip the write here (we'll
-        // capture it via the mouse path or via re-clamping in scroll_list_y).
-        // Instead, clamp list_scroll on read so an out-of-range value (e.g.
-        // after a refilter) lands cleanly.
-        let scroll = state
-            .list_scroll
-            .min(state.results.len().saturating_sub(visible.max(1)));
+        let mut scroll = state.list_scroll.min(count.saturating_sub(visible.max(1)));
+        if lines {
+            // Keep the selection visible when the floating window shrinks.
+            scroll = scroll.max((state.selected + 1).saturating_sub(visible));
+        }
 
         let list_items: Vec<ListItem> = state
             .results
@@ -431,25 +438,20 @@ impl Modal {
             .enumerate()
             .skip(scroll)
             .take(visible)
-            .filter_map(|(i, r)| {
-                let entry = state.entries.get(r.entry_index)?;
-                let is_selected = (scroll + i) == state.selected;
-                Some(build_result_row(
-                    entry,
-                    r,
-                    is_selected,
-                    t,
-                    list_area.width,
-                    state.list_scroll_x,
-                ))
-            })
+            .map(|(i, r)| build_result_row(state, r, i == state.selected, t, list_area.width))
             .collect();
         frame.render_widget(List::new(list_items), list_area);
 
-        // ── Right: preview pane (border title shows file:line) ───────────────
         let preview_title = state
             .current_entry()
-            .map(|e| format!(" {}:{} ", e.filename, e.line_no))
+            .map(|e| {
+                let path = &state.files[e.file_index].filename;
+                if lines {
+                    format!(" {path} · New ")
+                } else {
+                    format!(" {path}:{} ", e.line_no)
+                }
+            })
             .unwrap_or_else(|| String::from(" preview "));
         // .style() fills the block's interior with the diff view's page bg
         // (`t.ui.bg`) — same color the main diff view's empty area uses.
@@ -465,6 +467,21 @@ impl Modal {
         let preview_inner = preview_block.inner(cols[1]);
         frame.render_widget(preview_block, cols[1]);
 
+        if lines && !separator.is_empty() {
+            // Join the panes along one divider, with the prompt below the list.
+            let divider = cols[1].x;
+            let buf = frame.buffer_mut();
+            for (x, y, ch) in [
+                (divider, area.top(), '┬'),
+                (divider, area.bottom() - 1, '┴'),
+                (area.left(), separator.y, '├'),
+                (divider, separator.y, '┤'),
+            ] {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_char(ch);
+                }
+            }
+        }
         render_preview_pane(frame, preview_inner, state, t);
     }
 
@@ -672,22 +689,15 @@ impl Modal {
                     FileStatus::Deleted => ("D", t.ui.status_deleted),
                 };
 
-                let viewed_char = if item.viewed { "✓" } else { " " };
-
                 let spans = if is_selected {
                     let selected_style =
                         Style::default().fg(t.ui.selection_fg).bg(t.ui.selection_bg);
                     vec![
-                        Span::styled(format!(" {} ", viewed_char), selected_style),
                         Span::styled(format!("{} ", status_char), selected_style),
                         Span::styled(item.name.clone(), selected_style),
                     ]
                 } else {
                     vec![
-                        Span::styled(
-                            format!(" {} ", viewed_char),
-                            Style::default().fg(t.ui.viewed),
-                        ),
                         Span::styled(
                             format!("{} ", status_char),
                             Style::default().fg(status_color),
@@ -959,7 +969,7 @@ impl Modal {
                     _ => false,
                 }
             }
-            ModalContent::GlobalSearch { state, .. } => {
+            ModalContent::GlobalSearch { state, .. } if state.mode == GlobalSearchMode::Diff => {
                 // Modal is full-screen, split 50/50 between list and preview.
                 // Compute the column boundary so we know which pane the wheel
                 // event happened over.
@@ -1324,6 +1334,20 @@ impl Modal {
                 }
             }
             ModalContent::GlobalSearch { state, .. } => {
+                if key.code == KeyCode::Enter {
+                    return state.current_entry().map(|e| ModalResult::JumpToLine {
+                        file_index: e.file_index,
+                        line_no: e.line_no,
+                        focus_diff: state.mode != GlobalSearchMode::Diff,
+                        panel: match e.panel {
+                            MatchPanel::Old => DiffPanelFocus::Old,
+                            MatchPanel::New => DiffPanelFocus::New,
+                        },
+                    });
+                }
+                if state.mode != GlobalSearchMode::Diff {
+                    return handle_line_search_key(state, key, terminal_height);
+                }
                 // List pane occupies the full terminal height minus the
                 // bordered pane chrome (2) and the prompt + separator (2).
                 // That's the visible-rows count `ensure_*` methods need to
@@ -1361,11 +1385,6 @@ impl Modal {
                 match key.code {
                     KeyCode::Esc => Some(ModalResult::Dismissed),
                     KeyCode::Char('c') if ctrl => Some(ModalResult::Dismissed),
-                    KeyCode::Enter => state.current_entry().map(|e| ModalResult::JumpToLine {
-                        file_index: e.file_index,
-                        sbs_line_index: e.sbs_line_index,
-                        panel: e.panel,
-                    }),
                     KeyCode::PageUp => {
                         state.page_up(page_step);
                         None
@@ -1441,6 +1460,59 @@ impl Modal {
     }
 }
 
+fn line_search_margin(height: u16) -> u16 {
+    height / 10
+}
+
+fn handle_line_search_key(
+    state: &mut GlobalSearchState,
+    key: KeyEvent,
+    height: u16,
+) -> Option<ModalResult> {
+    use GlobalSearchMode::{LineInsert, LineNormal};
+
+    if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
+        return None;
+    }
+    // Two borders, separator and prompt occupy four rows.
+    let visible = height.saturating_sub(2 * line_search_margin(height) + 4) as usize;
+    match (state.mode, key.code) {
+        (LineInsert, KeyCode::Esc) => state.mode = LineNormal,
+        (LineNormal, KeyCode::Char('i')) => state.mode = LineInsert,
+        (LineNormal, KeyCode::Esc | KeyCode::Char('q')) => return Some(ModalResult::Dismissed),
+        (LineInsert, KeyCode::Down) | (LineNormal, KeyCode::Char('j')) => state.move_down(visible),
+        (LineInsert, KeyCode::Up) | (LineNormal, KeyCode::Char('k')) => state.move_up(visible),
+        (LineInsert, KeyCode::Backspace) => state.pop_char(),
+        (LineInsert, KeyCode::Char(c)) => state.push_char(c),
+        _ => {}
+    }
+    None
+}
+
+fn render_line_prompt(frame: &mut Frame, area: Rect, state: &GlobalSearchState) {
+    let ui = &theme::get().ui;
+    let count = state.result_count();
+    let position = (state.selected + 1).min(count);
+    let counter = Line::styled(format!(" {position}/{count} "), ui.text_muted);
+    let [prefix, input, status] = Layout::horizontal([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(counter.width() as u16),
+    ])
+    .areas(area);
+    frame.render_widget(Line::styled("❯ ", ui.border_focused).bold(), prefix);
+    frame.render_widget(counter, status);
+
+    let mut query = Line::styled(state.query.as_str(), ui.text_primary);
+    if state.mode == GlobalSearchMode::LineInsert {
+        query.push_span(Span::styled("▏", ui.border_focused));
+    }
+    if query.width() > usize::from(input.width) {
+        query = query.right_aligned();
+    }
+    frame.render_widget(query, input);
+}
+
 fn fuzzy_match(text: &str, pattern: &str) -> bool {
     if pattern.is_empty() {
         return true;
@@ -1457,34 +1529,16 @@ fn fuzzy_match(text: &str, pattern: &str) -> bool {
     pattern_chars.peek().is_none()
 }
 
-/// Build a single row in the global-search results list, telescope-style.
-///
-///   ❯ + src/foo/bar.rs:123  matched body text…       (selected row)
-///     - src/foo/bar.rs:124  another match…           (other row)
-///
-/// - Leading `❯ ` (focused color) marks the selected row.
-/// - A small `+`/`-`/`~`/` ` change symbol in its color sits between the
-///   selector and the path — conveys what kind of line this is without
-///   tinting the line number.
-/// - Filename and line number both in a dim/muted color (neutral, not green).
-/// - Body text in primary color, matched chars in search-match fg + bold.
-/// - Horizontal scroll (`scroll_x`) shifts everything after the selector left;
-///   the selector + change symbol stay pinned.
-/// - Selected row gets a full-width selection bg.
+/// One result per row: `path: text` for lines, `+ path:lineno  text` for Ctrl+F.
 fn build_result_row(
-    entry: &crate::command::diff::global_search::GlobalSearchEntry,
+    state: &GlobalSearchState,
     result: &crate::command::diff::global_search::ScoredResult,
     is_selected: bool,
     t: &crate::command::diff::theme::Theme,
     width: u16,
-    scroll_x: usize,
 ) -> ListItem<'static> {
-    let (sym_char, sym_color) = match entry.change {
-        LineChange::Added => ('+', t.ui.stats_added),
-        LineChange::Removed => ('-', t.ui.stats_removed),
-        LineChange::Modified => ('~', t.ui.status_modified),
-        LineChange::Equal => (' ', t.ui.text_muted),
-    };
+    let entry = &state.entries[result.entry_index];
+    let filename = &state.files[entry.file_index].filename;
 
     // Background everything will sit on (None = terminal default).
     let bg = if is_selected {
@@ -1510,37 +1564,49 @@ fn build_result_row(
         t.ui.text_muted
     };
 
-    // Selector + change symbol — fixed prefix that doesn't horizontally scroll.
     let mut spans: Vec<Span<'static>> = Vec::with_capacity(16);
     let selector = if is_selected {
-        Span::styled("❯ ", apply_bg(Style::default().fg(t.ui.border_focused).bold()))
+        let marker = if state.mode == GlobalSearchMode::Diff {
+            "❯ "
+        } else {
+            "▸ "
+        };
+        Span::styled(
+            marker,
+            apply_bg(Style::default().fg(t.ui.border_focused).bold()),
+        )
     } else {
         Span::styled("  ", apply_bg(Style::default()))
     };
     spans.push(selector);
-    spans.push(Span::styled(
-        format!("{} ", sym_char),
-        apply_bg(Style::default().fg(sym_color).bold()),
-    ));
-
-    // Walk the haystack ("filename:lineno  text") char by char so we can
-    // overlay match-highlight on individual chars. Indices into the haystack:
-    //   [0, filename_len)             → filename (meta color)
-    //   filename_len                  → ':'      (meta color)
-    //   [filename_len+1, prefix_len)  → lineno   (meta color — neutral)
-    //   [prefix_len, end)             → body text (body color)
-    let filename_len = entry.filename.chars().count();
-    let lineno_str_len = entry.line_no.to_string().chars().count();
-    let prefix_len = filename_len + 1 + lineno_str_len + 2;
+    let prefix_len = if state.mode == GlobalSearchMode::Diff {
+        let (sym_char, sym_color) = match entry.change {
+            LineChange::Added => ('+', t.ui.stats_added),
+            LineChange::Removed => ('-', t.ui.stats_removed),
+            LineChange::Modified => ('~', t.ui.status_modified),
+            LineChange::Equal => (' ', t.ui.text_muted),
+        };
+        spans.push(Span::styled(
+            format!("{sym_char} "),
+            apply_bg(Style::default().fg(sym_color).bold()),
+        ));
+        filename.chars().count() + 1 + entry.line_no.to_string().len() + 2
+    } else {
+        // The path is display-only. Match indices start at the first text character.
+        spans.push(Span::styled(
+            format!("{filename}: "),
+            apply_bg(Style::default().fg(meta_color)),
+        ));
+        0
+    };
 
     // Walk haystack chars, coalescing runs of same style into a single Span.
     // Previously emitted one `Span::styled(ch.to_string(), …)` per char — for
     // ~50 visible rows × ~80 chars that's thousands of tiny heap allocs per
     // frame. Style only changes at the filename→lineno→body boundary or when
     // crossing a match-index, so runs are typically long.
-    let mut to_skip = scroll_x;
+    let mut to_skip = state.list_scroll_x;
     let mut match_iter = result.match_indices.iter().peekable();
-    let mut emitted_chars = 0;
     let mut run = String::new();
     let mut run_style: Option<Style> = None;
     for (i, ch) in entry.haystack.chars().enumerate() {
@@ -1565,7 +1631,7 @@ fn build_result_row(
         };
         let mut style = Style::default().fg(fg);
         if is_match {
-            style = style.bold();
+            style = style.bg(t.ui.search_match_bg).bold();
         }
         let style = apply_bg(style);
         if run_style != Some(style) {
@@ -1577,7 +1643,6 @@ fn build_result_row(
             run_style = Some(style);
         }
         run.push(ch);
-        emitted_chars += 1;
     }
     if let Some(prev) = run_style {
         if !run.is_empty() {
@@ -1586,8 +1651,8 @@ fn build_result_row(
     }
 
     // Pad the line to full width when selected so the highlight bar runs across.
-    let used = 2 + 2 + emitted_chars; // "❯ " + "X " + visible haystack
     if is_selected {
+        let used = spans.iter().map(Span::width).sum::<usize>();
         let pad = (width as usize).saturating_sub(used);
         if pad > 0 {
             spans.push(Span::styled(
@@ -1644,6 +1709,37 @@ fn render_preview_pane(
         .map(|f| f.tab_width)
         .unwrap_or(4);
 
+    if state.mode != GlobalSearchMode::Diff {
+        let file = &state.files[entry.file_index];
+        let first = (entry.line_no - 1).saturating_sub(body_height / 2);
+        let rows: Vec<_> = file
+            .new
+            .lines()
+            .enumerate()
+            .skip(first)
+            .take(body_height)
+            .map(|(i, text)| {
+                make_preview_row(
+                    state,
+                    entry.file_index,
+                    MatchPanel::New,
+                    i + 1,
+                    &expand_tabs(text, tab_width),
+                    ' ',
+                    t.ui.bg,
+                    t.ui.bg,
+                    i + 1 == entry.line_no,
+                    t,
+                    body_width,
+                    0,
+                    tab_width,
+                )
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), body_area);
+        return;
+    }
+
     // ── Two-pass strategy ──────────────────────────────────────────────────
     // Pass 1: walk the full SBS and build a cheap Vec of `PreviewRowMeta`
     //   (just enum + a few usize/bool) in stacked-diff display order. No
@@ -1688,7 +1784,12 @@ fn render_preview_pane(
         };
 
         for (sbs_idx, sbs_line) in sbs.iter().enumerate() {
-            let is_match_row = sbs_idx == entry.sbs_line_index;
+            let is_match_row = match entry.panel {
+                MatchPanel::Old => &sbs_line.old_line,
+                MatchPanel::New => &sbs_line.new_line,
+            }
+            .as_ref()
+            .is_some_and(|(n, _)| *n == entry.line_no);
             match sbs_line.change_type {
                 ChangeType::Equal => {
                     flush(&mut metas, &mut pending, &mut cursor_idx);
@@ -1988,6 +2089,36 @@ fn calculate_keybindings_visible_height(terminal_height: u16, content_height: u1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_results_and_prompt_share_the_preview_background() {
+        use crate::command::diff::types::{DiffViewSettings, FileDiff, FileStatus};
+        use ratatui::backend::TestBackend;
+        use std::path::Path;
+
+        let files = [FileDiff {
+            filename: "a".into(),
+            old_content: String::new(),
+            new_content: "add\nadd\n".into(),
+            status: FileStatus::Added,
+            is_binary: false,
+        }];
+        let mut search =
+            GlobalSearchState::lines(&files, &DiffViewSettings::default(), Path::new(""));
+        search.push_char('d');
+        search.push_char('d');
+        let modal = Modal::global_search("行", search);
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let frame = terminal.draw(|frame| modal.render(frame)).unwrap();
+        let ui = &theme::get().ui;
+        let buf = frame.buffer;
+        assert_eq!(buf[(60, 8)].bg, ui.bg); // Preview.
+        assert_eq!(buf[(5, 8)].bg, ui.bg); // Empty list space.
+        assert_eq!(buf[(5, 16)].bg, ui.bg); // Prompt.
+        assert_eq!(buf[(7, 3)].bg, ui.selection_bg);
+        assert_eq!(buf[(7, 4)].bg, ui.bg); // Unselected path.
+        assert_eq!(buf[(11, 4)].bg, ui.search_match_bg);
+    }
 
     fn sessions() -> Vec<Session> {
         ["ses_first", "ses_second"]

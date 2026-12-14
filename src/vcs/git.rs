@@ -228,6 +228,10 @@ impl GitBackend {
 }
 
 impl VcsBackend for GitBackend {
+    fn workdir(&self) -> Option<&Path> {
+        self.repo.workdir()
+    }
+
     fn get_commit(&self, reference: &str) -> Result<CommitInfo, VcsError> {
         let reference = reference.trim();
         Self::validate_ref_format(reference)?;

@@ -22,6 +22,8 @@ pub enum PendingKey {
     None,
     G,
     Window,
+    Space,
+    SpaceF,
 }
 
 fn sidebar_item_path(item: &SidebarItem) -> &str {
@@ -259,7 +261,6 @@ pub struct AppState {
     pub viewport: DiffViewport,
     pub h_scroll: u16,
     pub focused_panel: FocusedPanel,
-    pub viewed_files: HashSet<usize>,
     pub show_sidebar: bool,
     pub settings: DiffViewSettings,
     pub diff_fullscreen: DiffFullscreen,
@@ -275,8 +276,6 @@ pub struct AppState {
     pub stacked_mode: bool,
     pub stacked_commits: Vec<StackedCommitInfo>,
     pub current_commit_index: usize,
-    /// Tracks viewed files per commit SHA (commit SHA -> set of viewed filenames)
-    stacked_viewed_files: HashMap<String, HashSet<String>>,
     /// VCS backend name ("git" or "jj")
     pub vcs_name: &'static str,
     // Selection state
@@ -390,7 +389,6 @@ impl AppState {
             viewport: DiffViewport::new(cursor),
             h_scroll: 0,
             focused_panel: FocusedPanel::default(),
-            viewed_files: HashSet::new(),
             show_sidebar: true,
             settings,
             diff_fullscreen: DiffFullscreen::default(),
@@ -404,7 +402,6 @@ impl AppState {
             stacked_mode: false,
             stacked_commits: Vec::new(),
             current_commit_index: 0,
-            stacked_viewed_files: HashMap::new(),
             vcs_name: "git", // Default, will be set by caller
             diff_panel_focus: DiffPanelFocus::default(),
             selection: Selection::default(),
@@ -826,68 +823,13 @@ impl AppState {
         }
     }
 
-    /// Save current viewed files for the current commit (stacked mode only)
-    pub fn save_stacked_viewed_files(&mut self) {
-        if !self.stacked_mode {
-            return;
-        }
-        if let Some(commit) = self.stacked_commits.get(self.current_commit_index) {
-            let viewed_filenames: HashSet<String> = self
-                .viewed_files
-                .iter()
-                .filter_map(|&idx| self.file_diffs.get(idx).map(|f| f.filename.clone()))
-                .collect();
-            self.stacked_viewed_files
-                .insert(commit.commit_id.clone(), viewed_filenames);
-        }
-    }
-
-    /// Load viewed files for the current commit (stacked mode only)
-    pub fn load_stacked_viewed_files(&mut self) {
-        if !self.stacked_mode {
-            return;
-        }
-        if let Some(commit) = self.stacked_commits.get(self.current_commit_index) {
-            if let Some(viewed_filenames) = self.stacked_viewed_files.get(&commit.commit_id) {
-                self.viewed_files = self
-                    .file_diffs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| viewed_filenames.contains(&f.filename))
-                    .map(|(i, _)| i)
-                    .collect();
-            } else {
-                self.viewed_files.clear();
-            }
-        }
-    }
-
-    /// Reload file diffs, optionally unmarking changed files from viewed set.
-    /// Preserves scroll position and current file when possible.
-    pub fn reload(
-        &mut self,
-        (file_diffs, comparison): (Vec<FileDiff>, DiffComparison),
-        changed_files: Option<&HashSet<String>>,
-    ) {
+    /// Reload file diffs, preserving scroll position and current file when possible.
+    pub fn reload(&mut self, (file_diffs, comparison): (Vec<FileDiff>, DiffComparison)) {
         // Store current state to preserve
         let old_filename = self
             .file_diffs
             .get(self.current_file)
             .map(|f| f.filename.clone());
-
-        // Convert viewed_files indices to filenames (to handle index changes after reload)
-        let mut viewed_filenames: HashSet<String> = self
-            .viewed_files
-            .iter()
-            .filter_map(|&idx| self.file_diffs.get(idx).map(|f| f.filename.clone()))
-            .collect();
-
-        // Remove changed files from viewed set
-        if let Some(changed) = changed_files {
-            for filename in changed {
-                viewed_filenames.remove(filename);
-            }
-        }
 
         self.file_diffs = file_diffs;
         self.comparison = comparison;
@@ -895,15 +837,6 @@ impl AppState {
         self.total_added = total_added;
         self.total_removed = total_removed;
         self.sidebar_items = build_file_tree(&self.file_diffs);
-
-        // Convert viewed filenames back to indices in the new file_diffs
-        self.viewed_files = self
-            .file_diffs
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| viewed_filenames.contains(&f.filename))
-            .map(|(i, _)| i)
-            .collect();
 
         // Preserve current file selection
         let preserved = old_filename
@@ -1365,7 +1298,7 @@ mod tests {
             base: "abcdef0".into(),
             target: "1234567".into(),
         };
-        state.reload((vec![make_file_diff("other.txt")], other), None);
+        state.reload((vec![make_file_diff("other.txt")], other));
         let target = state.annotation_target().unwrap();
         state.add_annotation("other.txt".into(), target, "ok".into(), now);
         assert_eq!(

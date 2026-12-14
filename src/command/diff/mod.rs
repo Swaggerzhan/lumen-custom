@@ -16,10 +16,8 @@ pub mod theme;
 mod types;
 mod watcher;
 
-use std::collections::HashSet;
 use std::io;
 use std::process::{self, Command};
-use std::thread;
 
 use spinoff::{spinners, Color, Spinner};
 
@@ -39,12 +37,12 @@ pub struct DiffOptions {
     pub focus: Option<String>,
     pub origin: Option<String>,
     pub wrap: bool,
+    pub mouse: bool,
 }
 
 #[derive(Clone)]
 pub struct PrInfo {
     pub number: u64,
-    pub node_id: String,
     pub repo_owner: String,
     pub repo_name: String,
     pub base_ref: String,
@@ -152,7 +150,7 @@ fn fetch_pr_info(pr_input: &str, repo_override: Option<&str>) -> Result<PrInfo, 
     };
 
     let query = format!(
-        r#"query {{ repository(owner: "{}", name: "{}") {{ pullRequest(number: {}) {{ id url baseRefName headRefName baseRefOid headRefOid baseRepository {{ owner {{ login }} }} headRepository {{ headRepositoryName: name owner {{ login }} }} }} }} }}"#,
+        r#"query {{ repository(owner: "{}", name: "{}") {{ pullRequest(number: {}) {{ url baseRefName headRefName baseRefOid headRefOid baseRepository {{ owner {{ login }} }} headRepository {{ headRepositoryName: name owner {{ login }} }} }} }} }}"#,
         repo_owner, repo_name, number
     );
 
@@ -169,8 +167,6 @@ fn fetch_pr_info(pr_input: &str, repo_override: Option<&str>) -> Result<PrInfo, 
     let json_str = String::from_utf8_lossy(&output.stdout);
 
     // Parse the GraphQL response
-    let node_id = extract_json_string(&json_str, "id")
-        .ok_or_else(|| "Could not parse PR node ID from GraphQL response".to_string())?;
     let base_ref =
         extract_json_string(&json_str, "baseRefName").unwrap_or_else(|| "base".to_string());
     let head_ref =
@@ -190,7 +186,6 @@ fn fetch_pr_info(pr_input: &str, repo_override: Option<&str>) -> Result<PrInfo, 
 
     Ok(PrInfo {
         number,
-        node_id,
         repo_owner,
         repo_name,
         base_ref,
@@ -234,119 +229,6 @@ fn extract_nested_login(json: &str, parent_key: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Fetch the list of files that are marked as viewed on GitHub
-pub fn fetch_viewed_files(pr_info: &PrInfo) -> Result<HashSet<String>, String> {
-    let query = format!(
-        r#"query {{ repository(owner: "{}", name: "{}") {{ pullRequest(number: {}) {{ files(first: 100) {{ nodes {{ path viewerViewedState }} }} }} }} }}"#,
-        pr_info.repo_owner, pr_info.repo_name, pr_info.number
-    );
-
-    let output = Command::new("gh")
-        .args(["api", "graphql", "-f", &format!("query={}", query)])
-        .output()
-        .map_err(|e| format!("Failed to run gh api graphql: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("gh api graphql failed: {}", stderr.trim()));
-    }
-
-    let json_str = String::from_utf8_lossy(&output.stdout);
-
-    // Parse the response to find viewed files
-    // Look for patterns like: "path":"filename","viewerViewedState":"VIEWED"
-    let mut viewed_files = HashSet::new();
-
-    // Simple parsing: find all path/viewerViewedState pairs
-    let mut remaining = json_str.as_ref();
-    while let Some(path_start) = remaining.find("\"path\":\"") {
-        let path_value_start = path_start + 8;
-        let after_path = &remaining[path_value_start..];
-        if let Some(path_end) = after_path.find('"') {
-            let path = &after_path[..path_end];
-
-            // Look for viewerViewedState after this path
-            let after_path_str = &after_path[path_end..];
-            if let Some(state_start) = after_path_str.find("\"viewerViewedState\":\"") {
-                let state_value_start = state_start + 21;
-                let after_state = &after_path_str[state_value_start..];
-                if let Some(state_end) = after_state.find('"') {
-                    let state = &after_state[..state_end];
-                    if state == "VIEWED" {
-                        viewed_files.insert(path.to_string());
-                    }
-                }
-            }
-
-            remaining = &remaining[path_value_start + path_end..];
-        } else {
-            break;
-        }
-    }
-
-    Ok(viewed_files)
-}
-
-/// Mark a file as viewed on GitHub PR (non-blocking, spawns a thread)
-pub fn mark_file_as_viewed_async(pr_info: &PrInfo, file_path: &str) {
-    let node_id = pr_info.node_id.clone();
-    let path = file_path.to_string();
-
-    thread::spawn(move || {
-        let _ = mark_file_as_viewed_sync(&node_id, &path);
-    });
-}
-
-/// Unmark a file as viewed on GitHub PR (non-blocking, spawns a thread)
-pub fn unmark_file_as_viewed_async(pr_info: &PrInfo, file_path: &str) {
-    let node_id = pr_info.node_id.clone();
-    let path = file_path.to_string();
-
-    thread::spawn(move || {
-        let _ = unmark_file_as_viewed_sync(&node_id, &path);
-    });
-}
-
-/// Mark a file as viewed on GitHub PR (blocking)
-fn mark_file_as_viewed_sync(node_id: &str, file_path: &str) -> Result<(), String> {
-    let mutation = format!(
-        r#"mutation {{ markFileAsViewed(input: {{ pullRequestId: "{}", path: "{}" }}) {{ clientMutationId }} }}"#,
-        node_id, file_path
-    );
-
-    let output = Command::new("gh")
-        .args(["api", "graphql", "-f", &format!("query={}", mutation)])
-        .output()
-        .map_err(|e| format!("Failed to run gh api graphql: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(stderr.trim().to_string());
-    }
-
-    Ok(())
-}
-
-/// Unmark a file as viewed on GitHub PR (blocking)
-fn unmark_file_as_viewed_sync(node_id: &str, file_path: &str) -> Result<(), String> {
-    let mutation = format!(
-        r#"mutation {{ unmarkFileAsViewed(input: {{ pullRequestId: "{}", path: "{}" }}) {{ clientMutationId }} }}"#,
-        node_id, file_path
-    );
-
-    let output = Command::new("gh")
-        .args(["api", "graphql", "-f", &format!("query={}", mutation)])
-        .output()
-        .map_err(|e| format!("Failed to run gh api graphql: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(stderr.trim().to_string());
-    }
-
-    Ok(())
 }
 
 fn detect_current_branch_pr() -> Result<String, String> {
@@ -492,7 +374,6 @@ mod tests {
     fn test_pr_comparison_uses_remote_revision_ids() {
         let pr = PrInfo {
             number: 123,
-            node_id: "PR_node".to_string(),
             repo_owner: "upstream".to_string(),
             repo_name: "repo".to_string(),
             base_ref: "main".to_string(),

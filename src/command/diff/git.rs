@@ -192,6 +192,7 @@ fn load_diffs(
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffComparison) {
     let comparison = refs.comparison();
+    let workdir = backend.workdir().unwrap_or(Path::new(""));
     let diffs = refs
         .changed_files(backend)
         .into_iter()
@@ -214,7 +215,7 @@ fn load_diffs(
                 Some(target) => backend
                     .get_file_content_at_ref(&target.reference, path)
                     .unwrap_or_default(),
-                None => fs::read_to_string(path).unwrap_or_default(),
+                None => fs::read_to_string(workdir.join(path)).unwrap_or_default(),
             };
             let status = if old_content.is_empty() && !new_content.is_empty() {
                 FileStatus::Added
@@ -562,6 +563,7 @@ mod tests {
             focus: None,
             origin: None,
             wrap: false,
+            mouse: false,
         };
         let (diffs, comparison) = load_file_diffs(&options, &backend);
         assert_eq!(comparison.base, backend.resolve_ref("HEAD").unwrap()[..7]);
@@ -662,6 +664,7 @@ mod tests {
             focus: None,
             origin: None,
             wrap: false,
+            mouse: false,
         };
 
         let (diffs, comparison) = load_file_diffs(&options, &backend);
@@ -736,6 +739,7 @@ mod tests {
             focus: None,
             origin: None,
             wrap: false,
+            mouse: false,
         };
 
         let (diffs, comparison) = load_file_diffs(&options, &backend);

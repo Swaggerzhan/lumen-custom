@@ -64,6 +64,9 @@ pub struct CommitInfo {
 /// not be thread-safe, so adding these bounds would prevent jj support.
 #[allow(dead_code)] // Not all methods used by all commands yet
 pub trait VcsBackend {
+    /// Root for the repository-relative paths returned by changed-file queries.
+    fn workdir(&self) -> Option<&Path>;
+
     /// Get commit info for a reference (SHA, HEAD, @, etc.)
     fn get_commit(&self, reference: &str) -> Result<CommitInfo, VcsError>;
 

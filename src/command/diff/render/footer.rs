@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use ratatui::{prelude::*, widgets::Paragraph};
 
 use crate::command::diff::opencode::Session;
@@ -13,8 +11,6 @@ pub struct FooterData<'a> {
     pub pr_info: Option<&'a PrInfo>,
     pub watching: bool,
     pub session: Option<&'a Session>,
-    pub current_file: usize,
-    pub viewed_files: &'a HashSet<usize>,
     pub line_stats_added: usize,
     pub line_stats_removed: usize,
     pub hunk_count: usize,
@@ -120,11 +116,6 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             (data.area_width as usize).saturating_sub(60).min(50)
         };
         let truncated_filename = truncate_path(data.filename, max_filename_len);
-        let viewed_indicator = if data.viewed_files.contains(&data.current_file) {
-            " ✓"
-        } else {
-            ""
-        };
 
         // Build stats spans (shown after filename)
         let stats_spans: Vec<Span> = if data.search_state.has_query() {
@@ -183,7 +174,6 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
                     truncated_filename,
                     Style::default().fg(t.ui.text_secondary).bg(bg),
                 ),
-                Span::styled(viewed_indicator, Style::default().fg(t.ui.viewed).bg(bg)),
             ];
             spans.extend(stats_spans);
             spans
@@ -202,7 +192,6 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
                     truncated_filename,
                     Style::default().fg(t.ui.text_secondary).bg(bg),
                 ),
-                Span::styled(viewed_indicator, Style::default().fg(t.ui.viewed).bg(bg)),
             ];
             spans.extend(stats_spans);
             spans.push(Span::styled(watch_indicator, Style::default().fg(t.ui.watching).bg(bg)));

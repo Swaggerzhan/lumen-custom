@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
-use std::sync::mpsc::TryRecvError;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crossterm::{
@@ -35,6 +35,29 @@ fn open_tui_writer() -> io::Result<Box<dyn Write + Send>> {
     Ok(Box::new(io::stdout()))
 }
 
+fn enter_tui(writer: &mut impl Write, mouse: bool) -> io::Result<()> {
+    enable_raw_mode()?;
+    execute!(writer, EnterAlternateScreen)?;
+    if mouse {
+        execute!(writer, EnableMouseCapture)?;
+    }
+    // Disambiguate Shift+Enter on terminals that support the kitty keyboard protocol.
+    let _ = execute!(
+        writer,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
+    Ok(())
+}
+
+fn leave_tui(writer: &mut impl Write, mouse: bool) -> io::Result<()> {
+    let _ = execute!(writer, PopKeyboardEnhancementFlags);
+    if mouse {
+        execute!(writer, DisableMouseCapture)?;
+    }
+    execute!(writer, LeaveAlternateScreen)?;
+    disable_raw_mode()
+}
+
 use super::annotation::{AnnotationEditor, AnnotationEditorResult};
 use super::coordinates::{extract_selected_text, PanelLayout};
 use super::git::{
@@ -44,8 +67,8 @@ use super::highlight;
 use super::opencode;
 use super::render::modal::{OpenCodeTask, OpenCodeUpdate};
 use super::render::{
-    render_diff, render_empty_state, truncate_path, FilePickerItem, KeyBind, KeyBindSection, Modal,
-    ModalContent, ModalFileStatus, ModalResult,
+    render_diff, render_empty_state, truncate_path, FilePickerItem, GlobalSearchState, KeyBind,
+    KeyBindSection, Modal, ModalContent, ModalFileStatus, ModalResult,
 };
 use super::state::{Annotation, AppState, DiffViewport, PendingKey};
 use super::theme;
@@ -53,11 +76,8 @@ use super::types::{
     CursorPosition, DiffComparison, DiffFullscreen, DiffPanelFocus, FileDiff, FileStatus,
     FocusedPanel, SelectionMode, SidebarItem,
 };
-use super::watcher::{setup_watcher, WatchEvent};
-use super::{
-    fetch_viewed_files, mark_file_as_viewed_async, unmark_file_as_viewed_async, DiffOptions, PrInfo,
-};
-use spinoff::{spinners, Color, Spinner};
+use super::watcher::setup_watcher;
+use super::{DiffOptions, PrInfo};
 
 use crate::commit_reference::CommitReference;
 use crate::vcs::{StackedCommitInfo, VcsBackend};
@@ -73,12 +93,10 @@ fn navigate_stacked_commit(
     if new_index >= state.stacked_commits.len() {
         return false;
     }
-    state.save_stacked_viewed_files();
     state.current_commit_index = new_index;
     if let Some(commit) = state.stacked_commits.get(new_index) {
         let review = load_single_commit_diffs(&commit.commit_id, &options.file, backend);
-        state.reload(review, None);
-        state.load_stacked_viewed_files();
+        state.reload(review);
         true
     } else {
         false
@@ -94,12 +112,19 @@ fn ensure_sidebar_visible(state: &mut AppState, visible_height: usize) {
     }
 }
 
-/// Consume navigation chords in normal mode only; input fields handle their own Ctrl+w.
+#[derive(Debug, PartialEq)]
+enum Chord {
+    Unhandled,
+    Consumed,
+    FindLines,
+}
+
+/// Consume navigation chords in normal mode only; input fields handle their own keys.
 fn handle_navigation_chord(
     state: &mut AppState,
     key: event::KeyEvent,
     visible_height: usize,
-) -> bool {
+) -> Chord {
     let pending = std::mem::take(&mut state.pending_key);
     match (pending, key.code, key.modifiers) {
         (PendingKey::Window, KeyCode::Char('h'), KeyModifiers::NONE) => {
@@ -111,13 +136,19 @@ fn handle_navigation_chord(
         (PendingKey::Window, KeyCode::Char('l'), KeyModifiers::NONE) => {
             state.focused_panel = FocusedPanel::DiffView;
         }
-        (PendingKey::Window, _, _) => {} // Cancel the prefix without executing the second key.
+        (PendingKey::Space, KeyCode::Char('f'), KeyModifiers::NONE) => {
+            state.pending_key = PendingKey::SpaceF;
+        }
+        (PendingKey::SpaceF, KeyCode::Char('l'), KeyModifiers::NONE) => return Chord::FindLines,
+        // Cancel an incomplete chord without executing its last key.
+        (PendingKey::Window | PendingKey::Space | PendingKey::SpaceF, _, _) => {}
+        (_, KeyCode::Char(' '), KeyModifiers::NONE) => state.pending_key = PendingKey::Space,
         (_, KeyCode::Char('w'), KeyModifiers::CONTROL) => state.pending_key = PendingKey::Window,
         (PendingKey::G, KeyCode::Char('g'), _) => state.viewport.move_to(0),
         (_, KeyCode::Char('g'), _) => state.pending_key = PendingKey::G,
-        _ => return false,
+        _ => return Chord::Unhandled,
     }
-    true
+    Chord::Consumed
 }
 
 /// Compute the largest horizontal scroll offset that still keeps content
@@ -218,10 +249,9 @@ fn max_sidebar_h_scroll(state: &AppState, term_width: u16) -> u16 {
     let mut max_label = 0usize;
     for item in &state.sidebar_items {
         let len = match item {
-            SidebarItem::Directory { name, depth, .. } => {
-                depth * 2 + 2 + 1 + 1 + name.chars().count()
+            SidebarItem::Directory { name, depth, .. } | SidebarItem::File { name, depth, .. } => {
+                depth * 2 + 2 + name.chars().count()
             }
-            SidebarItem::File { name, depth, .. } => depth * 2 + 2 + 1 + 1 + name.chars().count(),
         };
         max_label = max_label.max(len);
     }
@@ -339,18 +369,6 @@ pub fn run_app_stacked(
     run_app_internal(options, None, review, Some(commits), backend)
 }
 
-/// Sync viewed files from GitHub to local state
-fn sync_viewed_files_from_github(pr_info: &PrInfo, state: &mut AppState) {
-    if let Ok(viewed_paths) = fetch_viewed_files(pr_info) {
-        state.viewed_files.clear();
-        for (idx, diff) in state.file_diffs.iter().enumerate() {
-            if viewed_paths.contains(&diff.filename) {
-                state.viewed_files.insert(idx);
-            }
-        }
-    }
-}
-
 fn pick_session(pending_review: Option<String>) -> Modal {
     Modal::opencode_request(OpenCodeTask::LoadSessions, move || {
         Ok(OpenCodeUpdate::Sessions {
@@ -402,10 +420,14 @@ fn run_app_internal(
     theme::init(options.theme.as_deref());
     highlight::init();
 
-    // Initialize state before TUI so we can sync viewed files
     let mut state = AppState::new(review, options.focus.as_deref());
     state.settings.wrap = options.wrap;
     state.set_vcs_name(backend.name());
+    let cwd = std::env::current_dir()?;
+    let cwd_prefix = backend
+        .workdir()
+        .and_then(|root| cwd.strip_prefix(root).ok())
+        .unwrap_or(Path::new(""));
 
     // The footer displays the requested ref; annotations use the resolved comparison.
     let diff_ref_str = if let Some(pr) = &pr_info {
@@ -427,31 +449,10 @@ fn run_app_internal(
         state.init_stacked_mode(commits);
     }
 
-    // Load viewed files from GitHub on startup in PR mode (before TUI starts)
-    if let Some(ref pr) = pr_info {
-        let mut spinner = Spinner::new(
-            spinners::Dots,
-            format!("Syncing viewed status for {} files", state.file_diffs.len()),
-            Color::Cyan,
-        );
-        sync_viewed_files_from_github(pr, &mut state);
-        let viewed_count = state.viewed_files.len();
-        spinner.success(&format!("{} files marked as viewed", viewed_count));
-    }
-
     // Now enter TUI mode. Use /dev/tty when stdout is captured so the
     // alternate-screen escapes go to the real terminal, not the pipe.
-    enable_raw_mode()?;
     let mut tui_writer = open_tui_writer()?;
-    execute!(tui_writer, EnterAlternateScreen, EnableMouseCapture)?;
-    // Opt into the kitty keyboard protocol so terminals that support it
-    // (iTerm2 ≥3.5, kitty, wezterm, alacritty) deliver disambiguated key
-    // events — Shift+Enter as KeyCode::Enter+SHIFT, etc. Older terminals
-    // ignore this sequence silently, so we tolerate failure.
-    let _ = execute!(
-        tui_writer,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    );
+    enter_tui(&mut tui_writer, options.mouse)?;
 
     let mut terminal = Terminal::new(CrosstermBackend::new(tui_writer))?;
 
@@ -469,7 +470,6 @@ fn run_app_internal(
 
     let mut active_modal: Option<Modal> = None;
     let mut annotation_editor: Option<AnnotationEditor> = None;
-    let mut pending_watch_event: Option<WatchEvent> = None;
     let mut pending_events: VecDeque<Event> = VecDeque::new();
     let mut print_annotations_on_exit = false;
     let mut session = None;
@@ -495,23 +495,16 @@ fn run_app_internal(
                 Err(message) => Some(Modal::info("OpenCode", message)),
             };
         }
-        if let Some(ref rx) = watch_rx {
-            match rx.try_recv() {
-                Ok(event) => {
-                    state.needs_reload = true;
-                    if let Some(pending) = &mut pending_watch_event {
-                        pending.changed_files.extend(event.changed_files);
-                    } else {
-                        pending_watch_event = Some(event);
-                    }
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {}
-            }
+        if watch_rx.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
+            state.needs_reload = true;
         }
 
-        // Keep the comparison stable between opening an annotation and saving it.
-        if state.needs_reload && annotation_editor.is_none() {
+        // Drafts and search results refer to the comparison that was open at creation.
+        let searching = matches!(
+            active_modal.as_ref().map(|modal| &modal.content),
+            Some(ModalContent::GlobalSearch { .. })
+        );
+        if state.needs_reload && annotation_editor.is_none() && !searching {
             let review = if let Some(ref pr) = pr_info {
                 match pr.refresh().and_then(|updated| {
                     let files = load_pr_file_diffs(&updated)?;
@@ -534,14 +527,7 @@ fn run_app_internal(
                 load_file_diffs(&options, backend)
             };
 
-            // Pass changed files to reload so it can unmark them from viewed
-            let changed_files = pending_watch_event.take().map(|e| e.changed_files);
-            state.reload(review, changed_files.as_ref());
-
-            // Re-sync viewed files from GitHub in PR mode
-            if let Some(ref pr) = pr_info {
-                sync_viewed_files_from_github(pr, &mut state);
-            }
+            state.reload(review);
         }
 
         if state.file_diffs.is_empty() {
@@ -588,7 +574,6 @@ fn run_app_internal(
                     state.sidebar_selected,
                     state.sidebar_scroll,
                     state.sidebar_h_scroll,
-                    &state.viewed_files,
                     &state.settings,
                     hunk_count,
                     state.diff_fullscreen,
@@ -905,23 +890,25 @@ fn run_app_internal(
                                 }
                                 ModalResult::JumpToLine {
                                     file_index,
-                                    sbs_line_index,
-                                    panel: _panel,
+                                    line_no,
+                                    panel,
+                                    focus_diff,
                                 } => {
-                                    // Reveal + switch to the target file, then pin the
-                                    // matched sbs line to the top of the content area.
                                     state.reveal_file(file_index);
                                     state.select_file(file_index);
-                                    if let Some(idx) =
-                                        state.sidebar_visible_index_for_file(state.current_file)
-                                    {
-                                        state.sidebar_selected = idx;
-                                        let visible_height =
-                                            terminal.size()?.height.saturating_sub(5) as usize;
-                                        ensure_sidebar_visible(&mut state, visible_height);
+                                    if focus_diff {
+                                        state.focused_panel = FocusedPanel::DiffView;
                                     }
-                                    state.viewport.top = sbs_line_index;
-                                    state.viewport.place_at(sbs_line_index);
+                                    let height = term_height.saturating_sub(5).max(1) as usize;
+                                    ensure_sidebar_visible(&mut state, height);
+                                    if let Some(row) = find_sbs_index_for_line(
+                                        state.side_by_side_ref(),
+                                        panel,
+                                        line_no,
+                                    ) {
+                                        state.viewport.top = row;
+                                        state.viewport.place_at(row);
+                                    }
                                     active_modal = None;
                                 }
                                 ModalResult::Dismissed => {
@@ -931,6 +918,7 @@ fn run_app_internal(
                         }
                     }
                 }
+                Event::Mouse(_) if !options.mouse => {}
                 Event::Mouse(mouse) if active_modal.is_some() => {
                     if let Some(ref mut modal) = active_modal {
                         let term_size = terminal.size()?;
@@ -964,9 +952,7 @@ fn run_app_internal(
 
                     match mouse.kind {
                         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                            if state.pending_key == PendingKey::Window {
-                                state.pending_key = PendingKey::None;
-                            }
+                            state.pending_key = PendingKey::None;
                             if let Some(editor) = annotation_editor.as_ref() {
                                 // Click-outside saves local notes, never an immediate draft.
                                 if editor.send_immediately {
@@ -1313,8 +1299,18 @@ fn run_app_internal(
                 }
                 Event::Key(key) if key.kind == KeyEventKind::Press && active_modal.is_none() => {
                     state.show_selection_tooltip = false;
-                    if handle_navigation_chord(&mut state, key, visible_height) {
-                        continue;
+                    match handle_navigation_chord(&mut state, key, visible_height) {
+                        Chord::FindLines => {
+                            let search = GlobalSearchState::lines(
+                                &state.file_diffs,
+                                &state.settings,
+                                cwd_prefix,
+                            );
+                            active_modal = Some(Modal::global_search("行", search));
+                            continue;
+                        }
+                        Chord::Consumed => continue,
+                        Chord::Unhandled => {}
                     }
                     match key.code {
                         KeyCode::Esc | KeyCode::Char('c')
@@ -1445,7 +1441,6 @@ fn run_app_internal(
                                             name: diff.filename.clone(),
                                             file_index: i,
                                             status,
-                                            viewed: state.viewed_files.contains(&i),
                                         }
                                     })
                                     .collect();
@@ -1590,149 +1585,6 @@ fn run_app_internal(
                                 }
                             }
                         }
-                        KeyCode::Char(' ') => {
-                            if state.focused_panel == FocusedPanel::Sidebar
-                                && state.sidebar_selected < state.sidebar_visible_len()
-                            {
-                                let selected = state
-                                    .sidebar_item_at_visible(state.sidebar_selected)
-                                    .cloned();
-                                if let Some(selected) = selected {
-                                    match selected {
-                                        SidebarItem::File { file_index, .. } => {
-                                            let file_idx = file_index;
-                                            let filename =
-                                                state.file_diffs[file_idx].filename.clone();
-                                            let was_viewed = state.viewed_files.contains(&file_idx);
-
-                                            // Optimistic update - update local state immediately
-                                            if was_viewed {
-                                                state.viewed_files.remove(&file_idx);
-                                            } else {
-                                                state.viewed_files.insert(file_idx);
-                                            }
-
-                                            // Fire off async API call if in PR mode
-                                            if let Some(ref pr) = pr_info {
-                                                if was_viewed {
-                                                    unmark_file_as_viewed_async(pr, &filename);
-                                                } else {
-                                                    mark_file_as_viewed_async(pr, &filename);
-                                                }
-                                            }
-                                        }
-                                        SidebarItem::Directory { path, .. } => {
-                                            let dir_prefix = format!("{}/", path);
-                                            let child_indices: Vec<usize> = state
-                                                .sidebar_items
-                                                .iter()
-                                                .filter_map(|item| {
-                                                    if let SidebarItem::File {
-                                                        path: file_path,
-                                                        file_index,
-                                                        ..
-                                                    } = item
-                                                    {
-                                                        if file_path.starts_with(&dir_prefix) {
-                                                            return Some(*file_index);
-                                                        }
-                                                    }
-                                                    None
-                                                })
-                                                .collect();
-
-                                            let all_viewed = child_indices
-                                                .iter()
-                                                .all(|i| state.viewed_files.contains(i));
-
-                                            // Optimistic update - update local state immediately
-                                            if all_viewed {
-                                                for idx in &child_indices {
-                                                    state.viewed_files.remove(idx);
-                                                }
-                                            } else {
-                                                for idx in &child_indices {
-                                                    state.viewed_files.insert(*idx);
-                                                }
-                                            }
-
-                                            // Fire off async API calls if in PR mode
-                                            if let Some(ref pr) = pr_info {
-                                                for &idx in &child_indices {
-                                                    let filename = &state.file_diffs[idx].filename;
-                                                    if all_viewed {
-                                                        unmark_file_as_viewed_async(pr, filename);
-                                                    } else {
-                                                        mark_file_as_viewed_async(pr, filename);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if state.focused_panel == FocusedPanel::DiffView {
-                                let current_file = state.current_file;
-                                let filename = state.file_diffs[current_file].filename.clone();
-                                let was_viewed = state.viewed_files.contains(&current_file);
-
-                                // Optimistic update - update local state immediately
-                                if was_viewed {
-                                    state.viewed_files.remove(&current_file);
-                                } else {
-                                    state.viewed_files.insert(current_file);
-                                    // Move to next unviewed file
-                                    let mut next_file: Option<(usize, usize)> = None;
-                                    for (visible_idx, item_idx) in state
-                                        .sidebar_visible
-                                        .iter()
-                                        .enumerate()
-                                        .skip(state.sidebar_selected + 1)
-                                    {
-                                        if let SidebarItem::File { file_index, .. } =
-                                            &state.sidebar_items[*item_idx]
-                                        {
-                                            if !state.viewed_files.contains(file_index) {
-                                                next_file = Some((visible_idx, *file_index));
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if next_file.is_none() {
-                                        for (visible_idx, item_idx) in state
-                                            .sidebar_visible
-                                            .iter()
-                                            .enumerate()
-                                            .take(state.sidebar_selected)
-                                        {
-                                            if let SidebarItem::File { file_index, .. } =
-                                                &state.sidebar_items[*item_idx]
-                                            {
-                                                if !state.viewed_files.contains(file_index) {
-                                                    next_file = Some((visible_idx, *file_index));
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if let Some((idx, file_idx)) = next_file {
-                                        state.sidebar_selected = idx;
-                                        state.select_file(file_idx);
-                                        let visible_height =
-                                            terminal.size()?.height.saturating_sub(5) as usize;
-                                        ensure_sidebar_visible(&mut state, visible_height);
-                                    }
-                                }
-
-                                // Fire off async API call if in PR mode
-                                if let Some(ref pr) = pr_info {
-                                    if was_viewed {
-                                        unmark_file_as_viewed_async(pr, &filename);
-                                    } else {
-                                        mark_file_as_viewed_async(pr, &filename);
-                                    }
-                                }
-                            }
-                        }
                         KeyCode::PageDown => {
                             state.viewport.scroll_by(20, total_lines);
                         }
@@ -1810,16 +1662,7 @@ fn run_app_internal(
                         }
                         KeyCode::Char('e') => {
                             if !state.file_diffs.is_empty() {
-                                let _ = execute!(
-                                    terminal.backend_mut(),
-                                    PopKeyboardEnhancementFlags
-                                );
-                                execute!(
-                                    terminal.backend_mut(),
-                                    DisableMouseCapture,
-                                    LeaveAlternateScreen
-                                )?;
-                                disable_raw_mode()?;
+                                leave_tui(terminal.backend_mut(), options.mouse)?;
 
                                 let editor =
                                     std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
@@ -1854,16 +1697,7 @@ fn run_app_internal(
                                 };
                                 let _ = status;
 
-                                enable_raw_mode()?;
-                                execute!(
-                                    terminal.backend_mut(),
-                                    EnterAlternateScreen,
-                                    EnableMouseCapture
-                                )?;
-                                let _ = execute!(
-                                    terminal.backend_mut(),
-                                    PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-                                );
+                                enter_tui(terminal.backend_mut(), options.mouse)?;
                                 terminal.clear()?;
                             }
                         }
@@ -1892,10 +1726,7 @@ fn run_app_internal(
                         }
                         KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             // Global telescope-style search across all files.
-                            let gs = crate::command::diff::render::GlobalSearchState::build(
-                                &state.file_diffs,
-                                &state.settings,
-                            );
+                            let gs = GlobalSearchState::build(&state.file_diffs, &state.settings);
                             active_modal = Some(Modal::global_search("Search", gs));
                         }
                         KeyCode::Char('N') if state.search_state.has_query() => {
@@ -1980,10 +1811,6 @@ fn run_app_internal(
                                                 description:
                                                     "Open file in diff view / toggle directory",
                                             },
-                                            KeyBind {
-                                                key: "space",
-                                                description: "Toggle file as viewed",
-                                            },
                                         ],
                                     },
                                     KeyBindSection {
@@ -2014,10 +1841,6 @@ fn run_app_internal(
                                                 description: "Scroll by page",
                                             },
                                             KeyBind {
-                                                key: "space",
-                                                description: "Mark viewed & next file",
-                                            },
-                                            KeyBind {
                                                 key: "]",
                                                 description: "Toggle new panel fullscreen",
                                             },
@@ -2037,6 +1860,10 @@ fn run_app_internal(
                                             KeyBind {
                                                 key: "/",
                                                 description: "In-file incremental search",
+                                            },
+                                            KeyBind {
+                                                key: "space f l",
+                                                description: "Find lines in New (Esc, then j/k)",
                                             },
                                             KeyBind {
                                                 key: "ctrl+f",
@@ -2096,13 +1923,7 @@ fn run_app_internal(
         }
     }
 
-    let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
-    execute!(
-        terminal.backend_mut(),
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )?;
-    disable_raw_mode()?;
+    leave_tui(terminal.backend_mut(), options.mouse)?;
 
     if print_annotations_on_exit {
         let formatted = state.format_annotations_for_export();
@@ -2167,18 +1988,43 @@ mod tests {
 
         let prefix = event::KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
         let plain = |c| event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let press = |state: &mut AppState, key| handle_navigation_chord(state, key, 10);
         for (key, panel) in [('h', FocusedPanel::Sidebar), ('l', FocusedPanel::DiffView)] {
-            assert!(handle_navigation_chord(&mut state, prefix, 10));
-            assert!(handle_navigation_chord(&mut state, plain(key), 10));
+            assert_eq!(press(&mut state, prefix), Chord::Consumed);
+            assert_eq!(press(&mut state, plain(key)), Chord::Consumed);
             assert!(state.show_sidebar && state.focused_panel == panel);
             assert_eq!((state.current_file, state.sidebar_selected), (0, 1));
             assert_eq!((state.viewport.top, state.viewport.cursor), (1, 2));
             assert_eq!(state.focused_hunk, Some(1));
         }
-        assert!(handle_navigation_chord(&mut state, prefix, 10));
+        assert_eq!(press(&mut state, prefix), Chord::Consumed);
         let esc = event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        assert!(handle_navigation_chord(&mut state, esc, 10));
-        assert!(!handle_navigation_chord(&mut state, plain('h'), 10));
-        assert!(!handle_navigation_chord(&mut state, plain('w'), 10));
+        assert_eq!(press(&mut state, esc), Chord::Consumed);
+        for key in ['h', 'w'] {
+            assert_eq!(press(&mut state, plain(key)), Chord::Unhandled);
+        }
+    }
+
+    #[test]
+    fn line_search_requires_the_complete_chord() {
+        let comparison = DiffComparison {
+            base: "HEAD".into(),
+            target: "working tree".into(),
+        };
+        let mut state = AppState::new((vec![], comparison), None);
+        let mut press = |code| {
+            let key = event::KeyEvent::new(code, KeyModifiers::NONE);
+            handle_navigation_chord(&mut state, key, 10)
+        };
+        for (last, expected) in [
+            (KeyCode::Esc, Chord::Consumed),
+            (KeyCode::Char('q'), Chord::Consumed),
+            (KeyCode::Char('l'), Chord::FindLines),
+        ] {
+            assert_eq!(press(KeyCode::Char(' ')), Chord::Consumed);
+            assert_eq!(press(KeyCode::Char('f')), Chord::Consumed);
+            assert_eq!(press(last), expected);
+            assert_eq!(press(KeyCode::Char('l')), Chord::Unhandled);
+        }
     }
 }
