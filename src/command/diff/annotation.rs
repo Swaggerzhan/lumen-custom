@@ -25,6 +25,7 @@ pub enum AnnotationEditorResult {
 }
 
 const MIN_INNER_LINES: usize = 3;
+const EDITOR_PADDING: u16 = 4; // Gutter, left border, space, right border.
 
 pub(super) fn annotation_top_border(
     cursor: CursorLine,
@@ -53,16 +54,16 @@ pub struct AnnotationEditor<'a> {
     original_created_at: Option<SystemTime>,
 }
 
+/// Screen rows for one frame. Editing and submission use only the original TextArea.
+pub(super) struct EditorLayout<'a> {
+    pub editor: &'a AnnotationEditor<'a>,
+    rows: Vec<Line<'static>>,
+}
+
 impl<'a> AnnotationEditor<'a> {
     pub fn new(filename: String, target: AnnotationTarget) -> Self {
-        let mut textarea = TextArea::default();
-        let t = theme::get();
-
-        textarea.set_cursor_line_style(Style::default());
-        textarea.set_cursor_style(Style::default().bg(t.ui.text_primary).fg(t.ui.bg));
-
         Self {
-            textarea,
+            textarea: TextArea::default(),
             filename,
             target,
             id: None,
@@ -75,10 +76,6 @@ impl<'a> AnnotationEditor<'a> {
         self.textarea = TextArea::new(content.lines().map(String::from).collect());
         self.id = Some(id);
         self.original_created_at = Some(created_at);
-
-        let t = theme::get();
-        self.textarea.set_cursor_line_style(Style::default());
-        self.textarea.set_cursor_style(Style::default().bg(t.ui.text_primary).fg(t.ui.bg));
 
         self.textarea.move_cursor(tui_textarea::CursorMove::Bottom);
         self.textarea.move_cursor(tui_textarea::CursorMove::End);
@@ -96,13 +93,6 @@ impl<'a> AnnotationEditor<'a> {
 
     pub fn created_at(&self) -> SystemTime {
         self.original_created_at.unwrap_or_else(SystemTime::now)
-    }
-
-    /// Rows the editor wants to occupy: top + bottom borders, content padded to
-    /// `MIN_INNER_LINES`, plus a dim hint row floating below the box.
-    pub fn desired_height(&self) -> usize {
-        let content_lines = self.textarea.lines().len().max(1);
-        content_lines.max(MIN_INNER_LINES) + 2 + 1
     }
 
     pub fn handle_input(&mut self, key: KeyEvent) -> AnnotationEditorResult {
@@ -170,6 +160,74 @@ impl<'a> AnnotationEditor<'a> {
         }
     }
 
+    pub(super) fn layout(&self, panel: Rect) -> EditorLayout<'_> {
+        let width = usize::from(panel.width.saturating_sub(EDITOR_PADDING).max(1));
+        let height = usize::from(panel.height.saturating_sub(3)); // Borders and hint.
+        let cursor = self.textarea.cursor();
+        let selection = self.textarea.selection_range();
+        let ui = &theme::get().ui;
+        let cursor_style = Style::default().bg(ui.text_primary).fg(ui.bg);
+        let tab = " ".repeat(usize::from(self.textarea.tab_length()).max(1));
+        let mut rows = Vec::new();
+        let mut cursor_row = 0;
+
+        for (row, text) in self.textarea.lines().iter().enumerate() {
+            let mut line = Line::default();
+            let mut cells = 0;
+            let mut col = 0;
+            // An end-of-line cursor needs its own cell, even on an exactly full row.
+            let end_cell = (cursor.0 == row && cursor.1 == text.chars().count())
+                || selection.is_some_and(|(start, end)| start.0 <= row && row < end.0);
+            let span = Span::raw(text.as_str());
+            for symbol in span
+                .styled_graphemes(Style::default())
+                .map(|g| g.symbol)
+                .chain(end_cell.then_some(" "))
+            {
+                // TextArea indexes characters; the terminal displays graphemes in cells.
+                let next = col + symbol.chars().count();
+                let symbol = if symbol == "\t" {
+                    &tab[cells % tab.len()..]
+                } else {
+                    symbol
+                };
+                let size = Span::raw(symbol).width();
+                if cells > 0 && cells + size > width {
+                    rows.push(std::mem::take(&mut line));
+                    cells = 0;
+                }
+                let style = if cursor.0 == row && (col..next).contains(&cursor.1) {
+                    cursor_row = rows.len();
+                    cursor_style
+                } else if selection.is_some_and(|(start, end)| (start..end).contains(&(row, col))) {
+                    Style::default().bg(ui.selection_bg).fg(ui.selection_fg)
+                } else {
+                    Style::default()
+                };
+                if let Some(last) = line.spans.last_mut().filter(|s| s.style == style) {
+                    last.content.to_mut().push_str(symbol);
+                } else {
+                    line.push_span(Span::styled(symbol.to_owned(), style));
+                }
+                cells += size;
+                col = next;
+            }
+            rows.push(line);
+        }
+
+        let top = (cursor_row + 1).saturating_sub(height);
+        EditorLayout {
+            editor: self,
+            rows: rows.into_iter().skip(top).take(height).collect(),
+        }
+    }
+}
+
+impl EditorLayout<'_> {
+    pub fn desired_height(&self) -> usize {
+        self.rows.len().max(MIN_INNER_LINES) + 3
+    }
+
     /// Render the editor as an overlay at `area`. `accent` is the border color,
     /// `bg` the panel background. When `has_gutter` is true a `▍` indicator is
     /// painted on the leftmost column (matches saved line-range overlays).
@@ -184,7 +242,7 @@ impl<'a> AnnotationEditor<'a> {
         bg: Color,
         has_gutter: bool,
     ) {
-        if area.height < 4 || area.width < 5 {
+        if area.height < 4 || area.width <= EDITOR_PADDING {
             return;
         }
 
@@ -200,14 +258,20 @@ impl<'a> AnnotationEditor<'a> {
         let border_width = area.width.saturating_sub(3) as usize;
 
         // Top border
-        let top = annotation_top_border(self.target.cursor, border_width, has_gutter, border_style);
+        let top = annotation_top_border(
+            self.editor.target.cursor,
+            border_width,
+            has_gutter,
+            border_style,
+        );
         frame.render_widget(
             Paragraph::new(top).style(row_bg),
             Rect::new(area.x, area.y, area.width, 1),
         );
 
-        // Middle rows: gutter + left bar + (textarea) + right bar
+        // Middle rows: gutter + left bar + wrapped text + right bar
         let middle_rows = box_height.saturating_sub(2);
+        let inner_w = area.width - EDITOR_PADDING;
         for row in 0..middle_rows {
             let y = area.y + 1 + row;
             let prefix = if has_gutter {
@@ -222,20 +286,15 @@ impl<'a> AnnotationEditor<'a> {
                 Paragraph::new(prefix).style(row_bg),
                 Rect::new(area.x, y, 3, 1),
             );
+            let inner = Rect::new(area.x + 3, y, inner_w, 1);
+            frame.buffer_mut().set_style(inner, row_bg);
+            if let Some(line) = self.rows.get(usize::from(row)) {
+                frame.render_widget(line, inner);
+            }
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled("│", border_style))).style(row_bg),
                 Rect::new(area.x + area.width - 1, y, 1, 1),
             );
-        }
-
-        // Textarea inside the inner area (after gutter + left bar + space)
-        let inner_w = area.width.saturating_sub(4);
-        let inner_h = middle_rows;
-        if inner_w > 0 && inner_h > 0 {
-            let inner = Rect::new(area.x + 3, area.y + 1, inner_w, inner_h);
-            frame.render_widget(Clear, inner);
-            frame.render_widget(Paragraph::new("").style(row_bg), inner);
-            frame.render_widget(&self.textarea, inner);
         }
 
         // Clean bottom border
@@ -259,7 +318,7 @@ impl<'a> AnnotationEditor<'a> {
         let key_style = Style::default().fg(t.ui.text_secondary);
         let label_style = Style::default().fg(t.ui.border_unfocused);
         let sep_style = Style::default().fg(t.ui.border_unfocused);
-        let action = if self.send_immediately {
+        let action = if self.editor.send_immediately {
             " send"
         } else {
             " save"
@@ -277,5 +336,52 @@ impl<'a> AnnotationEditor<'a> {
             Paragraph::new(hint).style(row_bg),
             Rect::new(area.x, area.y + area.height - 1, area.width, 1),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::diff::types::DiffPanelFocus;
+
+    #[test]
+    fn soft_wrap_keeps_the_cursor_visible_without_editing_the_draft() {
+        let target = AnnotationTarget {
+            panel: DiffPanelFocus::New,
+            start_line: 1,
+            end_line: 1,
+            cursor: CursorLine::New(1),
+        };
+        let text = "abc中文e\u{301}fg\n12345678";
+        let mut editor = AnnotationEditor::new("file".into(), target).with_existing(
+            1,
+            text,
+            SystemTime::UNIX_EPOCH,
+        );
+        let rows = |panel| {
+            editor
+                .layout(panel)
+                .rows
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+        };
+        // Four cells: never split a wide glyph or separate a combining accent.
+        assert_eq!(
+            rows(Rect::new(0, 0, 8, 12)),
+            ["abc", "中文", "e\u{301}fg", "1234", "5678", " "]
+        );
+        assert_eq!(rows(Rect::new(0, 0, 8, 6)), ["1234", "5678", " "]);
+        assert_eq!(
+            rows(Rect::new(0, 0, 16, 6)),
+            ["abc中文e\u{301}fg", "12345678 "]
+        );
+        editor.handle_input(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        let layout = editor.layout(Rect::new(0, 0, 8, 6));
+        assert_eq!(layout.rows[2].to_string(), "e\u{301}fg");
+        let cursor = layout.rows[2].spans.last().unwrap();
+        assert_eq!(cursor.content, "g");
+        assert_eq!(cursor.style.bg, Some(theme::get().ui.text_primary));
+        assert_eq!(editor.content(), text);
     }
 }

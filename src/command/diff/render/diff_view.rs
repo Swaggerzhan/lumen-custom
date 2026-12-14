@@ -5,7 +5,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
-use crate::command::diff::annotation::{annotation_top_border, AnnotationEditor};
+use crate::command::diff::annotation::{annotation_top_border, AnnotationEditor, EditorLayout};
 use crate::command::diff::context::{compute_context_lines, ContextLine};
 use crate::command::diff::highlight::{highlight_line_spans, FileHighlighter};
 use crate::command::diff::opencode::Session;
@@ -17,7 +17,7 @@ use crate::command::diff::theme;
 /// active inline editor (new or editing an existing annotation).
 enum OverlaySlot<'a, 'e> {
     Saved(&'a Annotation),
-    Editor(&'e AnnotationEditor<'e>),
+    Editor(EditorLayout<'e>),
 }
 
 impl<'a, 'e> OverlaySlot<'a, 'e> {
@@ -31,7 +31,7 @@ impl<'a, 'e> OverlaySlot<'a, 'e> {
     fn target(&self) -> &AnnotationTarget {
         match self {
             OverlaySlot::Saved(a) => &a.target,
-            OverlaySlot::Editor(e) => &e.target,
+            OverlaySlot::Editor(e) => &e.editor.target,
         }
     }
 
@@ -67,11 +67,9 @@ fn keep_editor_visible<'a, 'e>(
 /// Build the line-range overlay slot list for a given file.
 fn build_line_slots<'a, 'e>(
     saved: impl Iterator<Item = &'a Annotation>,
-    editor: Option<&'e AnnotationEditor<'e>>,
-    filename: &str,
+    editor: Option<EditorLayout<'e>>,
 ) -> Vec<OverlaySlot<'a, 'e>> {
-    let editor = editor.filter(|e| e.filename == filename);
-    let edit_id = editor.and_then(|e| e.id);
+    let edit_id = editor.as_ref().and_then(|layout| layout.editor.id);
     let mut slots: Vec<OverlaySlot<'a, 'e>> = saved
         .filter(|a| Some(a.id) != edit_id)
         .map(OverlaySlot::Saved)
@@ -1428,9 +1426,6 @@ pub fn render_diff<'a>(
         focused_range.contains(&line) && !matches!(change, ChangeType::Equal)
     };
 
-    let line_slots = build_line_slots(annotations, editor, &diff.filename);
-    let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
-
     let (old_area, new_area) = match diff_fullscreen {
         _ if is_new_file => (None, Some(main_area)),
         _ if is_deleted_file => (Some(main_area), None),
@@ -1443,6 +1438,20 @@ pub fn render_diff<'a>(
             (Some(panels[0]), Some(panels[1]))
         }
     };
+    let overlay_area = |panel| {
+        let area = if panel == DiffPanelFocus::Old {
+            old_area
+        } else {
+            new_area
+        };
+        area.unwrap_or(main_area).inner(Margin::new(1, 1))
+    };
+    let editor_layout = editor
+        .filter(|e| e.filename == diff.filename)
+        .map(|e| e.layout(overlay_area(e.target.panel)));
+    let line_slots = build_line_slots(annotations, editor_layout);
+    let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
+
     let old_row_target_width = old_area
         .map(|area| area.width.saturating_sub(2) as usize + h_scroll as usize)
         .unwrap_or(0);
@@ -2043,14 +2052,14 @@ pub fn render_diff<'a>(
         keep_editor_visible(&mut slot_overlays, &line_slots, visible_height);
         for &(line_pos, slot) in &slot_overlays {
             let is_new = slot.target().panel != DiffPanelFocus::Old;
-            let area = if is_new { new_area } else { old_area }.unwrap_or(main_area);
+            let area = overlay_area(slot.target().panel);
             render_overlay_slot(
                 frame,
                 line_pos,
                 slot,
-                area.x + 1,
-                area.y + 1,
-                area.width.saturating_sub(2),
+                area.x,
+                area.y,
+                area.width,
                 main_area,
                 bg,
                 t,
@@ -2240,10 +2249,7 @@ mod tests {
                         Some(0), &[0], false, None, 0, 0, &rows, "git", std::iter::empty(),
                         &Selection::default(), &old, &new, 200, 0, Some(&editor), None,
                     );
-                    assert_eq!(
-                        rect,
-                        Some(Rect::new(1, expected_y, 78, editor.desired_height() as u16))
-                    );
+                    assert_eq!(rect, Some(Rect::new(1, expected_y, 78, 6)));
                 })
                 .unwrap();
         }

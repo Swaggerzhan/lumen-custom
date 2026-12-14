@@ -164,14 +164,17 @@ esac
         at(1, "oldafter")
         keys("I")
         wait("immediate editor", lambda text, _: "Enter send" in text)
-        keys("-l", "检查缓存")
+        draft = "检查缓存" + "中" * 60 + "END"
+        keys("-l", draft)
+        wait("soft-wrapped draft", lambda text, _: "检查缓存" in text and "END" in text
+             and text.count("中") == 60)
         keys("C-j")
         keys("-l", "请修改")
         keys("Enter")
         wait("new session picker", lambda text, _: "Enter send" in text and "缓存更新" in text)
         keys("j", "j", "Enter")
         review = (f"Compare: {base} -> working tree\n\n{cache_file}:1 (working tree)\n"
-                  "Cursor: new L1\n检查缓存\n请修改")
+                  f"Cursor: new L1\n{draft}\n请修改")
         queued("ses_a0123456789", review, 1)
 
         keys("S")
