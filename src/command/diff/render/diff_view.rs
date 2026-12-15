@@ -1291,6 +1291,7 @@ pub fn render_diff<'a>(
     total_added: usize,
     total_removed: usize,
     editor: Option<&AnnotationEditor>,
+    editor_focused: bool,
     session: Option<&Session>,
 ) -> (usize, Vec<(usize, usize)>, Vec<(u64, Rect)>, Option<Rect>) {
     let area = frame.area();
@@ -1444,7 +1445,7 @@ pub fn render_diff<'a>(
     };
     let editor_layout = editor
         .filter(|e| e.filename == diff.filename)
-        .map(|e| e.layout(overlay_area(e.target.panel)));
+        .map(|e| e.layout(overlay_area(e.target.panel), editor_focused));
     let line_slots = build_line_slots(annotations, editor_layout);
     let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
 
@@ -2174,7 +2175,7 @@ mod tests {
                             0, 0, 0, &settings, hunks.len(), DiffFullscreen::None,
                             &SearchState::default(), "HEAD", None, Some(focus), &hunks, false,
                             None, 0, 0, &rows, "git", std::iter::empty(), &Selection::default(),
-                            &old_hl, &new_hl, 0, 0, None, None,
+                            &old_hl, &new_hl, 0, 0, None, false, None,
                         );
                     })
                     .unwrap();
@@ -2241,11 +2242,14 @@ mod tests {
                         0, 0, 0,
                         &settings, 1, DiffFullscreen::None, &SearchState::default(), "HEAD", None,
                         Some(0), &[0], false, None, 0, 0, &rows, "git", std::iter::empty(),
-                        &Selection::default(), &old, &new, 200, 0, Some(&editor), None,
+                        &Selection::default(), &old, &new, 200, 0, Some(&editor), true, None,
                     );
                     assert_eq!(rect, Some(Rect::new(1, expected_y, 78, 6)));
                 })
                 .unwrap();
+            terminal
+                .backend_mut()
+                .assert_cursor_position((4, expected_y + 1));
         }
     }
 }

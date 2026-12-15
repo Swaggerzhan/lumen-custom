@@ -615,6 +615,7 @@ fn run_app_internal(
                     state.total_added,
                     state.total_removed,
                     annotation_editor.as_ref(),
+                    active_modal.is_none() && !state.search_state.is_active(),
                     session.as_ref(),
                 );
                 row_offset.set(offset);

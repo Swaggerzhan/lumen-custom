@@ -58,6 +58,7 @@ pub struct AnnotationEditor<'a> {
 pub(super) struct EditorLayout<'a> {
     pub editor: &'a AnnotationEditor<'a>,
     rows: Vec<Line<'static>>,
+    cursor: Option<Position>,
 }
 
 impl<'a> AnnotationEditor<'a> {
@@ -160,16 +161,16 @@ impl<'a> AnnotationEditor<'a> {
         }
     }
 
-    pub(super) fn layout(&self, panel: Rect) -> EditorLayout<'_> {
+    pub(super) fn layout(&self, panel: Rect, focused: bool) -> EditorLayout<'_> {
         let width = usize::from(panel.width.saturating_sub(EDITOR_PADDING).max(1));
         let height = usize::from(panel.height.saturating_sub(3)); // Borders and hint.
         let cursor = self.textarea.cursor();
         let selection = self.textarea.selection_range();
         let ui = &theme::get().ui;
-        let cursor_style = Style::default().bg(ui.text_primary).fg(ui.bg);
         let tab = " ".repeat(usize::from(self.textarea.tab_length()).max(1));
         let mut rows = Vec::new();
         let mut cursor_row = 0;
+        let mut cursor_col = 0;
 
         for (row, text) in self.textarea.lines().iter().enumerate() {
             let mut line = Line::default();
@@ -196,10 +197,13 @@ impl<'a> AnnotationEditor<'a> {
                     rows.push(std::mem::take(&mut line));
                     cells = 0;
                 }
-                let style = if cursor.0 == row && (col..next).contains(&cursor.1) {
+                if cursor.0 == row && (col..next).contains(&cursor.1) {
                     cursor_row = rows.len();
-                    cursor_style
-                } else if selection.is_some_and(|(start, end)| (start..end).contains(&(row, col))) {
+                    cursor_col = cells;
+                }
+                let selected =
+                    selection.is_some_and(|(start, end)| (start..end).contains(&(row, col)));
+                let style = if selected {
                     Style::default().bg(ui.selection_bg).fg(ui.selection_fg)
                 } else {
                     Style::default()
@@ -219,6 +223,8 @@ impl<'a> AnnotationEditor<'a> {
         EditorLayout {
             editor: self,
             rows: rows.into_iter().skip(top).take(height).collect(),
+            cursor: (focused && height > 0)
+                .then(|| Position::new(cursor_col as u16, (cursor_row - top) as u16)),
         }
     }
 }
@@ -290,6 +296,10 @@ impl EditorLayout<'_> {
             frame.buffer_mut().set_style(inner, row_bg);
             if let Some(line) = self.rows.get(usize::from(row)) {
                 frame.render_widget(line, inner);
+                // The terminal uses its native cursor to position IME preedit and candidates.
+                if let Some(cursor) = self.cursor.filter(|p| p.y == row && p.x < inner.width) {
+                    frame.set_cursor_position((inner.x + cursor.x, y));
+                }
             }
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled("│", border_style))).style(row_bg),
@@ -343,6 +353,37 @@ impl EditorLayout<'_> {
 mod tests {
     use super::*;
     use crate::command::diff::types::DiffPanelFocus;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn terminal_cursor_tracks_wide_characters_and_wrapped_rows() {
+        let target = AnnotationTarget {
+            panel: DiffPanelFocus::New,
+            start_line: 1,
+            end_line: 1,
+            cursor: CursorLine::New(1),
+        };
+        let mut editor = AnnotationEditor::new("file".into(), target);
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        let area = Rect::new(5, 2, 8, 6); // Four text cells per row, starting at (8, 3).
+        for (key, position) in [
+            (KeyCode::Char('a'), (9, 3)),
+            (KeyCode::Char('中'), (11, 3)),
+            (KeyCode::Char('文'), (10, 4)),
+            (KeyCode::Char('字'), (8, 5)),
+            (KeyCode::Left, (10, 4)),
+            (KeyCode::Left, (8, 4)),
+            (KeyCode::Left, (9, 3)),
+        ] {
+            editor.handle_input(KeyEvent::new(key, KeyModifiers::NONE));
+            let layout = editor.layout(area, true);
+            terminal
+                .draw(|frame| layout.render_inline(frame, area, Color::Blue, Color::Black, true))
+                .unwrap();
+            terminal.backend_mut().assert_cursor_position(position);
+        }
+        assert!(editor.layout(area, false).cursor.is_none());
+    }
 
     #[test]
     fn soft_wrap_keeps_the_cursor_visible_without_editing_the_draft() {
@@ -360,7 +401,7 @@ mod tests {
         );
         let rows = |panel| {
             editor
-                .layout(panel)
+                .layout(panel, true)
                 .rows
                 .iter()
                 .map(Line::to_string)
@@ -371,17 +412,21 @@ mod tests {
             rows(Rect::new(0, 0, 8, 12)),
             ["abc", "中文", "e\u{301}fg", "1234", "5678", " "]
         );
-        assert_eq!(rows(Rect::new(0, 0, 8, 6)), ["1234", "5678", " "]);
+        let narrow = Rect::new(0, 0, 8, 6);
+        assert_eq!(rows(narrow), ["1234", "5678", " "]);
+        assert_eq!(
+            editor.layout(narrow, true).cursor,
+            Some(Position::new(0, 2))
+        );
         assert_eq!(
             rows(Rect::new(0, 0, 16, 6)),
             ["abc中文e\u{301}fg", "12345678 "]
         );
         editor.handle_input(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        let layout = editor.layout(Rect::new(0, 0, 8, 6));
+        let layout = editor.layout(narrow, true);
         assert_eq!(layout.rows[2].to_string(), "e\u{301}fg");
-        let cursor = layout.rows[2].spans.last().unwrap();
-        assert_eq!(cursor.content, "g");
-        assert_eq!(cursor.style.bg, Some(theme::get().ui.text_primary));
+        assert_eq!(layout.cursor, Some(Position::new(2, 2)));
+        assert!(layout.rows[2].spans.iter().all(|s| s.style.bg.is_none()));
         assert_eq!(editor.content(), text);
     }
 }
