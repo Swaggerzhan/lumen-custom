@@ -1,12 +1,14 @@
 use std::collections::HashSet;
+use std::ops::Range;
 
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Padding, Paragraph},
 };
 
+use crate::command::diff::state::DiffOverview;
 use crate::command::diff::theme;
-use crate::command::diff::types::{FileStatus, SidebarItem};
+use crate::command::diff::types::{ChangeType, FileStatus, SidebarItem};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
@@ -145,9 +147,7 @@ pub fn render_sidebar(
         .take(visible_height)
         .collect();
 
-    // Drop the right border so the sidebar shares a single vertical line with
-    // the adjacent diff panel. The parent renderer fixes up the corner cells
-    // at the boundary so the joined borders use `┬` / `┴` junctions.
+    // Reserve the last column for the viewport, beside the diff's left border.
     let borders = Borders::TOP | Borders::LEFT | Borders::BOTTOM;
 
     let para = Paragraph::new(visible_lines)
@@ -157,9 +157,39 @@ pub fn render_sidebar(
             Block::default()
                 .title(title)
                 .borders(borders)
+                .padding(Padding::right(1))
                 .border_style(border_style)
                 .style(Style::default().bg(bg)),
         );
 
     frame.render_widget(para, area);
+}
+
+pub(super) fn render_overview(
+    buf: &mut Buffer,
+    diff_area: Rect,
+    overview: &DiffOverview,
+    visible: Range<usize>,
+) {
+    if diff_area.x == 0 || diff_area.width < 2 {
+        return;
+    }
+    let ui = &theme::get().ui;
+    let scope = overview.scope(visible);
+    for (i, mark) in overview.marks.iter().enumerate() {
+        let y = diff_area.y + 1 + i as u16;
+        let position = if scope.contains(&i) {
+            ui.border_focused
+        } else {
+            ui.border_unfocused
+        };
+        let change = match mark {
+            ChangeType::Equal => ui.border_unfocused,
+            ChangeType::Insert => ui.status_added,
+            ChangeType::Delete => ui.status_deleted,
+            ChangeType::Modified => ui.status_modified,
+        };
+        buf[(diff_area.x - 1, y)].set_char('▎').set_fg(position);
+        buf[(diff_area.x, y)].set_char('▎').set_fg(change);
+    }
 }

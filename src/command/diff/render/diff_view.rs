@@ -10,7 +10,9 @@ use crate::command::diff::context::{compute_context_lines, ContextLine};
 use crate::command::diff::highlight::{highlight_line_spans, FileHighlighter};
 use crate::command::diff::opencode::Session;
 use crate::command::diff::search::{MatchPanel, SearchState};
-use crate::command::diff::state::{Annotation, AnnotationTarget, DiffViewport, TreeCache};
+use crate::command::diff::state::{
+    Annotation, AnnotationTarget, DiffOverview, DiffViewport, TreeCache,
+};
 use crate::command::diff::theme;
 
 /// One overlay slot in the rendered diff: either a saved annotation or the
@@ -86,7 +88,7 @@ use crate::command::diff::types::{
 use crate::command::diff::PrInfo;
 
 use super::footer::{render_footer, FooterData};
-use super::sidebar::render_sidebar;
+use super::sidebar::{render_overview, render_sidebar};
 
 /// Render the header bar for stacked diff mode showing commit info with navigation arrows
 fn render_stacked_header(
@@ -423,11 +425,6 @@ fn blank_diff_line(width: usize, bg: Color) -> Line<'static> {
         " ".repeat(width),
         Style::default().bg(bg),
     )])
-}
-
-pub struct LineStats {
-    pub added: usize,
-    pub removed: usize,
 }
 
 pub(super) fn expand_tabs_in_spans<'a>(spans: Vec<Span<'a>>, tab_width: usize) -> Vec<Span<'a>> {
@@ -879,24 +876,6 @@ fn apply_selection_to_spans<'a>(
     result
 }
 
-
-pub fn compute_line_stats(side_by_side: &[DiffLine]) -> LineStats {
-    let mut added = 0;
-    let mut removed = 0;
-    for line in side_by_side {
-        match line.change_type {
-            ChangeType::Insert => added += 1,
-            ChangeType::Delete => removed += 1,
-            ChangeType::Modified => {
-                added += 1;
-                removed += 1;
-            }
-            ChangeType::Equal => {}
-        }
-    }
-    LineStats { added, removed }
-}
-
 /// Style configuration for rendering a diff line's gutter and background.
 struct DiffLineStyle {
     old_bg: Option<Color>,
@@ -1263,6 +1242,7 @@ pub fn render_diff<'a>(
     collapsed_dirs: &HashSet<String>,
     current_file: usize,
     viewport: &mut DiffViewport,
+    overview: &mut DiffOverview,
     h_scroll: u16,
     watching: bool,
     show_sidebar: bool,
@@ -1400,8 +1380,8 @@ pub fn render_diff<'a>(
         return (0, Vec::new(), Vec::new(), None);
     }
 
-    // side_by_side is now passed as a parameter (pre-computed and cached)
-    let line_stats = compute_line_stats(side_by_side);
+    let visible_height = main_area.height.saturating_sub(2) as usize;
+    overview.update(side_by_side, visible_height);
 
     let is_new_file = diff.old_content.is_empty() && !diff.new_content.is_empty();
     let is_deleted_file = !diff.old_content.is_empty() && diff.new_content.is_empty();
@@ -1458,7 +1438,6 @@ pub fn render_diff<'a>(
             area.width.saturating_sub(borders) as usize + h_scroll as usize
         })
         .unwrap_or(0);
-    let visible_height = main_area.height.saturating_sub(2) as usize;
     let row_height = |idx: usize| {
         let line = &side_by_side[idx];
         let code_height = if settings.wrap {
@@ -2086,13 +2065,24 @@ pub fn render_diff<'a>(
         }
     }
 
-    // Merge the sidebar's right border with the diff panel's left border into
-    // a single shared line by overwriting the corner cells with T-junctions.
+    // Draw the tracks after the panels so scrolling never moves the change marks.
     if show_sidebar {
         let junction_x = main_area.x;
         let top_y = main_area.y;
         let bottom_y = main_area.y + main_area.height.saturating_sub(1);
         let buf = frame.buffer_mut();
+        let mut rows = content_height;
+        // An editor pinned to the bottom can cover rows before its actual anchor.
+        if let Some(rect) = editor_rect.filter(|rect| rect.bottom() == bottom_y) {
+            rows = rows.saturating_sub(rect.height as usize);
+        }
+        for &(after, extra) in &overlay_gaps {
+            if after >= rows {
+                break;
+            }
+            rows = rows.saturating_sub(extra).max(after + 1);
+        }
+        render_overview(buf, main_area, overview, scroll_usize..scroll_usize + rows);
         if let Some(cell) = buf.cell_mut(ratatui::layout::Position::new(junction_x, top_y)) {
             cell.set_char('┬');
             cell.set_fg(border_color);
@@ -2114,8 +2104,8 @@ pub fn render_diff<'a>(
             pr_info,
             watching,
             session,
-            line_stats_added: line_stats.added,
-            line_stats_removed: line_stats.removed,
+            line_stats_added: overview.added,
+            line_stats_removed: overview.removed,
             hunk_count,
             focused_hunk,
             search_state,
@@ -2132,6 +2122,83 @@ mod tests {
     use crate::command::diff::state::CursorLine;
     use crate::command::diff::{diff_algo::compute_side_by_side, types::FileStatus};
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn overview_tracks_visible_rows_without_moving_the_change_marks() {
+        let long = "x".repeat(55);
+        let diff = FileDiff {
+            filename: "sample.txt".into(),
+            old_content: format!("{long}\nb\nc\ndeleted\nd\ne\nf\ng\nh\nold\ni\nj\nk\nl\n"),
+            new_content: format!("{long}\nadded\nb\nc\nd\ne\nf\ng\nh\nnew\ni\nj\nk\nl\ntail\n"),
+            status: FileStatus::Modified,
+            is_binary: false,
+        };
+        let rows = compute_side_by_side(&diff.old_content, &diff.new_content, 4);
+        let old = FileHighlighter::new(&diff.old_content, &diff.filename);
+        let new = FileHighlighter::new(&diff.new_content, &diff.filename);
+        let editor = AnnotationEditor::new(
+            diff.filename.clone(),
+            AnnotationTarget {
+                panel: DiffPanelFocus::New,
+                start_line: 2,
+                end_line: 2,
+                cursor: CursorLine::New(2),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 11)).unwrap();
+        let mut overview = DiffOverview::default();
+        let ui = &theme::get().ui;
+        let dim = ui.border_unfocused;
+        let marks = [
+            ui.status_added, dim, ui.status_deleted, dim, dim, ui.status_modified, dim,
+            ui.status_added,
+        ];
+        // Sixteen aligned rows on eight screen rows. The first line wraps to three.
+        for (top, wrap, editor, scope) in [
+            (0, false, None, 0..4),
+            (1, false, None, 1..5),
+            (0, true, None, 0..3),
+            (0, false, Some(&editor), 0..1),
+            (8, true, None, 4..8),
+        ] {
+            let mut viewport = DiffViewport::new(0);
+            viewport.scroll_by(top, rows.len());
+            let settings = DiffViewSettings {
+                wrap,
+                ..Default::default()
+            };
+            let frame = terminal
+                .draw(|frame| {
+                    render_diff(
+                        frame, &diff, &[], &TreeCache::default(), &[], &[], &HashSet::new(),
+                        0, &mut viewport, &mut overview, 0, false, true, FocusedPanel::DiffView,
+                        0, 0, 0, &settings, 4, DiffFullscreen::None, &SearchState::default(),
+                        "HEAD", None, None, &[], false, None, 0, 0, &rows, "git",
+                        std::iter::empty(), &Selection::default(), &old, &new, 3, 2,
+                        editor, editor.is_some(), None,
+                    );
+                })
+                .unwrap();
+            assert_eq!(frame.buffer[(20, 0)].symbol(), "┬");
+            assert_eq!(frame.buffer[(20, 9)].symbol(), "┴");
+            for (i, change) in marks.iter().enumerate() {
+                let y = i as u16 + 1;
+                let position = if scope.contains(&i) {
+                    ui.border_focused
+                } else {
+                    dim
+                };
+                assert_eq!(frame.buffer[(19, y)].symbol(), "▎");
+                assert_eq!(frame.buffer[(20, y)].symbol(), "▎");
+                assert_eq!(
+                    frame.buffer[(19, y)].fg, position,
+                    "top={top}, wrap={wrap}, y={y}"
+                );
+                assert_eq!(frame.buffer[(20, y)].fg, *change);
+            }
+        }
+        assert_eq!((overview.added, overview.removed), (3, 2));
+    }
 
     #[test]
     fn hunk_gutters_and_cursor_follow_aligned_rows_even_after_scrolling() {
@@ -2171,7 +2238,8 @@ mod tests {
                     .draw(|frame| {
                         render_diff(
                             frame, &diff, &[], &TreeCache::default(), &[], &[], &HashSet::new(),
-                            0, &mut viewport, 0, false, false, FocusedPanel::DiffView,
+                            0, &mut viewport, &mut DiffOverview::default(), 0, false, false,
+                            FocusedPanel::DiffView,
                             0, 0, 0, &settings, hunks.len(), DiffFullscreen::None,
                             &SearchState::default(), "HEAD", None, Some(focus), &hunks, false,
                             None, 0, 0, &rows, "git", std::iter::empty(), &Selection::default(),
@@ -2238,7 +2306,8 @@ mod tests {
                 .draw(|frame| {
                     let (_, _, _, rect) = render_diff(
                         frame, &diff, &[], &TreeCache::default(), &[], &[], &HashSet::new(),
-                        0, &mut DiffViewport::new(0), 0, false, false, FocusedPanel::DiffView,
+                        0, &mut DiffViewport::new(0), &mut DiffOverview::default(), 0, false,
+                        false, FocusedPanel::DiffView,
                         0, 0, 0,
                         &settings, 1, DiffFullscreen::None, &SearchState::default(), "HEAD", None,
                         Some(0), &[0], false, None, 0, 0, &rows, "git", std::iter::empty(),

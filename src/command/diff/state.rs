@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::time::SystemTime;
 
 use tree_sitter::{Parser, Tree};
@@ -175,6 +176,80 @@ pub struct TreeCache {
     pub new_file_trees: HashMap<String, Tree>,
 }
 
+/// Whole-file marks and footer counts, invalidated with the aligned diff.
+#[derive(Default)]
+pub struct DiffOverview {
+    rows: usize,
+    pub marks: Vec<ChangeType>,
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl DiffOverview {
+    pub fn update(&mut self, lines: &[DiffLine], height: usize) {
+        if self.rows == lines.len() && self.marks.len() == height {
+            return;
+        }
+        *self = Self {
+            rows: lines.len(),
+            marks: vec![ChangeType::Equal; height],
+            ..Self::default()
+        };
+        for (i, line) in lines.iter().enumerate() {
+            match line.change_type {
+                ChangeType::Equal => continue,
+                ChangeType::Insert => self.added += 1,
+                ChangeType::Delete => self.removed += 1,
+                ChangeType::Modified => {
+                    self.added += 1;
+                    self.removed += 1;
+                }
+            }
+            let span = self.project(i..i + 1);
+            for mark in &mut self.marks[span] {
+                *mark = if *mark == ChangeType::Equal || *mark == line.change_type {
+                    line.change_type
+                } else {
+                    ChangeType::Modified
+                };
+            }
+        }
+    }
+
+    /// Change marks cover every cell touched by the changed rows.
+    fn project(&self, rows: Range<usize>) -> Range<usize> {
+        let height = self.marks.len();
+        let end = rows.end.min(self.rows);
+        if rows.start >= end || height == 0 {
+            return 0..0;
+        }
+        let first = rows.start * height / self.rows;
+        let last = if self.rows > height {
+            (end - 1) * height / self.rows + 1
+        } else {
+            end * height / self.rows
+        };
+        first..last
+    }
+
+    /// Size the viewport independently of its position so crossing a cell
+    /// boundary while scrolling cannot make it grow or shrink.
+    pub fn scope(&self, visible: Range<usize>) -> Range<usize> {
+        let height = self.marks.len();
+        let count = visible.end.min(self.rows).saturating_sub(visible.start);
+        if count == 0 || height == 0 {
+            return 0..0;
+        }
+        let scrollable = self.rows - count;
+        if scrollable == 0 {
+            return 0..height;
+        }
+        let length = ((count * height + self.rows / 2) / self.rows).max(1);
+        let start = (visible.start * (height - length) + scrollable / 2) / scrollable;
+        start..start + length
+    }
+}
+
 /// Both positions index aligned diff rows, not either file's line numbers.
 #[derive(Clone, Copy, Debug)]
 pub struct DiffViewport {
@@ -290,6 +365,7 @@ pub struct AppState {
     // Cached diff computation
     /// Cached side_by_side diff for current file (invalidated on file change)
     cached_side_by_side: Option<(usize, Vec<DiffLine>)>,
+    pub overview: DiffOverview,
     /// Cached hunk starts for current file
     cached_hunks: Option<(usize, Vec<usize>)>,
     /// Cached total line count for current file (avoids recomputing diff for max_scroll)
@@ -408,6 +484,7 @@ impl AppState {
             is_dragging: false,
             show_selection_tooltip: false,
             cached_side_by_side: None,
+            overview: DiffOverview::default(),
             cached_hunks: None,
             cached_total_lines: None,
             cached_highlighters: None,
@@ -607,6 +684,7 @@ impl AppState {
     /// Invalidate the cache (call when file changes)
     pub fn invalidate_cache(&mut self) {
         self.cached_side_by_side = None;
+        self.overview = DiffOverview::default();
         self.cached_hunks = None;
         self.cached_total_lines = None;
         self.cached_highlighters = None;
@@ -1051,6 +1129,63 @@ mod tests {
             status: FileStatus::Added,
             is_binary: false,
         }
+    }
+
+    #[test]
+    fn overview_rescales_changes_without_losing_single_lines() {
+        use ChangeType::{Delete, Equal, Insert, Modified};
+
+        let rows = compute_side_by_side("old\nsame\n", "same\nnew\n", 4);
+        let mut overview = DiffOverview::default();
+        overview.update(&rows, 1);
+        assert_eq!(overview.marks, [Modified]);
+        assert_eq!(overview.project(2..3), 0..1);
+        overview.update(&rows, 6);
+        assert_eq!(overview.marks, [Delete, Delete, Equal, Equal, Insert, Insert]);
+        assert_eq!(overview.project(1..3), 2..6);
+        assert_eq!((overview.added, overview.removed), (1, 1));
+        overview.update(&rows, 0);
+        assert!(overview.project(0..3).is_empty());
+        overview.update(&[], 6);
+        assert!(overview.project(0..6).is_empty());
+    }
+
+    #[test]
+    fn overview_scope_keeps_its_length_while_scrolling() {
+        let overview = DiffOverview {
+            rows: 800,
+            marks: vec![ChangeType::Equal; 40],
+            ..Default::default()
+        };
+        for top in 0..=760 {
+            let start = (top + 10) / 20;
+            assert_eq!(overview.scope(top..top + 40), start..start + 2);
+        }
+        assert_eq!(overview.scope(799..800), 39..40);
+        assert_eq!(overview.scope(0..800), 0..40);
+        assert!(overview.scope(0..0).is_empty());
+    }
+
+    #[test]
+    fn overview_resets_on_file_change_and_same_length_reload() {
+        let deleted = FileDiff {
+            old_content: "content\n".into(),
+            new_content: String::new(),
+            status: FileStatus::Deleted,
+            ..make_file_diff("b.txt")
+        };
+        let mut state = AppState::new(working_tree(vec![make_file_diff("a.txt"), deleted]), None);
+        let check = |state: &mut AppState, mark| {
+            state.ensure_cache();
+            let rows = &state.cached_side_by_side.as_ref().unwrap().1;
+            state.overview.update(rows, 8);
+            assert_eq!(state.overview.marks, [mark; 8]);
+        };
+        check(&mut state, ChangeType::Insert);
+        state.select_file(1);
+        check(&mut state, ChangeType::Delete);
+        state.reload(working_tree(vec![make_file_diff("a.txt"), make_file_diff("b.txt")]));
+        check(&mut state, ChangeType::Insert);
     }
 
     #[test]

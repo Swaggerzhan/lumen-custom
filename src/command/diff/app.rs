@@ -242,9 +242,8 @@ fn max_sidebar_h_scroll(state: &AppState, term_width: u16) -> u16 {
         return 0;
     }
     let sidebar_width = (term_width / 4).clamp(20, 35) as usize;
-    // Sidebar uses Borders::TOP | LEFT | BOTTOM (the right edge is shared
-    // with the diff panel's left border), so only the left border eats width.
-    let inner_width = sidebar_width.saturating_sub(1);
+    // The left border and viewport track each occupy one column.
+    let inner_width = sidebar_width.saturating_sub(2);
 
     let mut max_label = 0usize;
     for item in &state.sidebar_items {
@@ -560,6 +559,7 @@ fn run_app_internal(
             state.update_search_matches();
             // Ensure highlighters are cached (only recomputed when file changes)
             state.get_highlighters();
+            let mut overview = std::mem::take(&mut state.overview);
             let diff = &state.file_diffs[state.current_file];
             let side_by_side = state.side_by_side_ref();
             let hunks = state.hunks_ref();
@@ -583,6 +583,7 @@ fn run_app_internal(
                     &state.collapsed_dirs,
                     state.current_file,
                     &mut viewport,
+                    &mut overview,
                     if state.settings.wrap {
                         0
                     } else {
@@ -705,6 +706,7 @@ fn run_app_internal(
                 render_overlay(frame, active_modal.as_ref(), session.as_ref(), queued_at);
             })?;
             state.viewport = viewport;
+            state.overview = overview;
             state.content_row_offset = row_offset.get();
             state.annotation_overlay_gaps = gaps_cell.into_inner();
             state.annotation_rects = rects_cell.into_inner();
@@ -964,6 +966,7 @@ fn run_app_internal(
                     } else {
                         0u16
                     };
+                    let tree_width = sidebar_width.saturating_sub(1);
 
                     // For new/deleted files the renderer uses a single full-width panel,
                     // so override diff_fullscreen so PanelLayout matches.
@@ -1058,7 +1061,7 @@ fn run_app_internal(
                                     );
                                 }
                             } else if state.show_sidebar
-                                && mouse.column < sidebar_width
+                                && mouse.column < tree_width
                                 && mouse.row >= header_height
                                 && mouse.row < term_size.height.saturating_sub(footer_height)
                             {
@@ -1245,9 +1248,9 @@ fn run_app_internal(
 
                             // Apply the accumulated scroll delta
                             let in_sidebar = state.show_sidebar
-                                && mouse.column < sidebar_width
+                                && mouse.column < tree_width
                                 && mouse.row < term_size.height.saturating_sub(footer_height);
-                            let in_diff = mouse.column >= sidebar_width
+                            let in_diff = mouse.column >= tree_width
                                 && mouse.row < term_size.height.saturating_sub(footer_height);
 
                             if in_sidebar {
@@ -1295,9 +1298,9 @@ fn run_app_internal(
 
                             // Apply the accumulated horizontal scroll delta
                             let in_sidebar = state.show_sidebar
-                                && mouse.column < sidebar_width
+                                && mouse.column < tree_width
                                 && mouse.row < term_size.height.saturating_sub(footer_height);
-                            let in_diff = mouse.column >= sidebar_width
+                            let in_diff = mouse.column >= tree_width
                                 && mouse.row < term_size.height.saturating_sub(footer_height);
 
                             if in_sidebar {

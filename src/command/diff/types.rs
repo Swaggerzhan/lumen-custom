@@ -114,7 +114,7 @@ impl DiffLine {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeType {
     Equal,
     Delete,
