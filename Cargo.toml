@@ -22,6 +22,9 @@ xml-rs = "0.8"
 dirs = "6.0.0"
 ratatui = "0.29"
 crossterm = "0.28"
+rand = "0.9"
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-width = "0.2"
 similar = { version = "2.6", features = ["inline", "unicode"] }
 notify = "7.0"
 notify-debouncer-mini = "0.5"

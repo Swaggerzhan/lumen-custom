@@ -159,7 +159,7 @@ impl Modal {
         match response.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err("OpenCode request stopped.".into())),
+            Err(TryRecvError::Disconnected) => Some(Err("OpenCode 请求已中断".into())),
         }
     }
 
@@ -310,8 +310,8 @@ impl Modal {
             }
             ModalContent::OpenCodePending { task, .. } => {
                 let message = match task {
-                    OpenCodeTask::LoadSessions => "Loading project sessions…",
-                    OpenCodeTask::Send => "Sending review…",
+                    OpenCodeTask::LoadSessions => "正在加载项目会话…",
+                    OpenCodeTask::Send => "正在发送评审意见…",
                 };
                 self.render_info(frame, modal_area, "OpenCode", message);
             }
@@ -519,16 +519,16 @@ impl Modal {
         let t = theme::get();
         let (title, hint) = match action {
             SessionAction::Send(_) => (
-                " Send review to OpenCode ",
-                " j/k select · Enter send · Esc cancel ",
+                " 发送评审意见到 OpenCode ",
+                " j/k 选择 · Enter 发送 · Esc 取消 ",
             ),
             SessionAction::Open => (
-                " Choose OpenCode session ",
-                " j/k select · Enter open · Esc cancel ",
+                " 选择 OpenCode 会话 ",
+                " j/k 选择 · Enter 打开 · Esc 取消 ",
             ),
             SessionAction::Select => (
-                " OpenCode sessions ",
-                " j/k select · Enter use session · Esc cancel ",
+                " OpenCode 会话 ",
+                " j/k 选择 · Enter 绑定 · Esc 取消 ",
             ),
         };
         let block = Block::default()

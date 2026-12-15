@@ -1,6 +1,7 @@
 use ratatui::{prelude::*, widgets::Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::command::diff::opencode::Session;
+use crate::command::diff::chat::Attach;
 use crate::command::diff::search::{SearchMode, SearchState};
 use crate::command::diff::theme;
 use crate::command::diff::PrInfo;
@@ -10,7 +11,7 @@ pub struct FooterData<'a> {
     pub commit_ref: &'a str,
     pub pr_info: Option<&'a PrInfo>,
     pub watching: bool,
-    pub session: Option<&'a Session>,
+    pub attach: Attach<'a>,
     pub line_stats_added: usize,
     pub line_stats_removed: usize,
     pub hunk_count: usize,
@@ -23,17 +24,13 @@ pub struct FooterData<'a> {
 /// For example: "aadfadf/bsdff/casdfdsf/config.rs" -> "a/b/casdfdsf/config.rs"
 /// Keeps the last directory component and filename intact when possible.
 pub fn truncate_path(path: &str, max_len: usize) -> String {
-    if path.len() <= max_len {
+    if path.width() <= max_len {
         return path.to_string();
     }
 
     let parts: Vec<&str> = path.split('/').collect();
     if parts.len() <= 1 {
-        // No directories, just truncate the filename at the end
-        if path.len() > max_len {
-            return format!("{}...", &path[..max_len.saturating_sub(3)]);
-        }
-        return path.to_string();
+        return truncate_text(path, max_len);
     }
 
     // Start by abbreviating directories from the beginning
@@ -58,7 +55,7 @@ pub fn truncate_path(path: &str, max_len: usize) -> String {
         result_parts.push(filename.to_string());
 
         let result = result_parts.join("/");
-        if result.len() <= max_len {
+        if result.width() <= max_len {
             return result;
         }
     }
@@ -74,17 +71,114 @@ pub fn truncate_path(path: &str, max_len: usize) -> String {
         format!("{}/", abbreviated_dirs.join("/"))
     };
 
-    let remaining = max_len.saturating_sub(prefix.len());
-    if remaining > 3 && filename.len() > remaining {
-        format!("{}{}...", prefix, &filename[..remaining.saturating_sub(3)])
+    if prefix.width() > max_len {
+        return truncate_text(&format!("{prefix}{filename}"), max_len);
+    }
+    let remaining = max_len - prefix.width();
+    format!("{}{}", prefix, truncate_text(filename, remaining))
+}
+
+fn truncate_text(text: &str, max_width: usize) -> String {
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    let suffix = &"..."[..max_width.min(3)];
+    let available = max_width - suffix.len();
+    let mut width = 0;
+    let end = text
+        .char_indices()
+        .find_map(|(idx, ch)| {
+            width += ch.width().unwrap_or(0);
+            (width > available).then_some(idx)
+        })
+        .unwrap_or(text.len());
+    format!("{}{suffix}", &text[..end])
+}
+
+pub fn attach_line(attach: Attach<'_>, max_width: usize) -> Line<'static> {
+    let ui = &theme::get().ui;
+    let muted = Style::default().fg(ui.text_muted).bg(ui.bg);
+    let Some(session) = attach.session else {
+        let label = if max_width >= "OpenCode Attach: None".width() {
+            "OpenCode Attach: None"
+        } else if max_width >= "OC None".width() {
+            "OC None"
+        } else if max_width >= "None".width() {
+            "None"
+        } else if max_width >= 2 {
+            "OC"
+        } else if max_width == 1 {
+            "…"
+        } else {
+            ""
+        };
+        return Line::styled(label, muted);
+    };
+
+    let status = match attach.active {
+        Some(true) => "● Active",
+        Some(false) => "○ Idle",
+        None => "…",
+    };
+    // Reserve the Active width even while idle or waiting for synchronization.
+    let status = format!(
+        "{status}{}",
+        " ".repeat("● Active".width() - status.width())
+    );
+    let label = session.label();
+    let id_prefix_width = session.short_id().width() + 3;
+    let min_label_width = label.width().min(id_prefix_width + 3);
+    let full_fixed_width = "OpenCode Attach: ".width() + 2 + status.width();
+    let (prefix, label, gap) = if max_width >= full_fixed_width + min_label_width {
+        (
+            "OpenCode Attach: ",
+            truncate_text(&label, max_width - full_fixed_width),
+            "  ",
+        )
     } else {
-        format!("{}{}", prefix, filename)
+        ("OC ", format!("[{}]", session.short_id()), " ")
+    };
+    let status_style = if attach.active == Some(true) {
+        muted.fg(ui.highlight)
+    } else {
+        muted
+    };
+    if prefix.width() + label.width() + gap.width() + status.width() > max_width {
+        let prefix = if max_width >= 3 + status.width() {
+            "OC "
+        } else {
+            ""
+        };
+        let status = if max_width >= status.width() {
+            status
+        } else {
+            status.chars().take(usize::from(max_width > 0)).collect()
+        };
+        return Line::from(vec![
+            Span::styled(prefix, muted),
+            Span::styled(status, status_style),
+        ]);
+    }
+    Line::from(vec![
+        Span::styled(prefix, muted),
+        Span::styled(label, muted.fg(ui.text_secondary)),
+        Span::styled(gap, muted),
+        Span::styled(status, status_style),
+    ])
+}
+
+fn compact_attach_width(attach: Attach<'_>) -> usize {
+    if let Some(session) = attach.session {
+        "OC [] ● Active".width() + session.short_id().width()
+    } else {
+        "OC None".width()
     }
 }
 
 pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
     let t = theme::get();
     let bg = t.ui.bg;
+    let width = usize::from(footer_area.width);
 
     if data.search_state.is_active() {
         let prefix = match data.search_state.mode {
@@ -99,15 +193,14 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             ),
             Span::styled("_", Style::default().fg(t.ui.text_muted).bg(bg)),
         ];
-        let remaining_width =
-            footer_area.width as usize - prefix.len() - data.search_state.query.len() - 1;
-        let mut spans = search_spans;
-        spans.push(Span::styled(
-            " ".repeat(remaining_width),
-            Style::default().bg(bg),
-        ));
-        let footer = Paragraph::new(Line::from(spans)).style(Style::default().bg(bg));
-        frame.render_widget(footer, footer_area);
+        let search_line = Line::from(search_spans);
+        let label = attach_line(data.attach, width.saturating_sub(search_line.width() + 1));
+        let [search, attach] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(label.width() as u16)])
+                .areas(footer_area);
+        let style = Style::default().bg(bg);
+        frame.render_widget(Paragraph::new(search_line).style(style), search);
+        frame.render_widget(Paragraph::new(label).style(style), attach);
     } else {
         let watch_indicator = if data.watching { " watching" } else { "" };
         let max_filename_len = if data.search_state.has_query() {
@@ -259,27 +352,116 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
 
         let left_line = Line::from(left_spans);
         let right_line = Line::from(right_spans);
-        let width = usize::from(footer_area.width);
-        let mut left_width = left_line.width().min(width);
-        let mut label = Line::default();
-        if let Some(session) = data.session {
-            label = Line::styled(format!(" S: {} ", session.label()), t.ui.highlight);
-            // Keep the destination visible even on long branch names. Clip by
-            // terminal cells, not bytes, so wide session titles stay intact.
-            let available = width.saturating_sub(right_line.width());
-            let reserved = label.width().min(available / 2);
-            left_width = left_width.min(available - reserved);
-        }
-        let right_width = right_line.width().min(width - left_width);
-        let [left, middle, right] = Layout::horizontal([
+        let compact_width = compact_attach_width(data.attach).min(width);
+        let attach_width = (width / 2)
+            .max(compact_width)
+            .min(width.saturating_sub(right_line.width()).max(compact_width));
+        let label = attach_line(data.attach, attach_width);
+        let right_width = right_line.width().min(width - label.width());
+        let left_width = left_line.width().min(width - label.width() - right_width);
+        let [left, gap, right, attach] = Layout::horizontal([
             Constraint::Length(left_width as u16),
             Constraint::Min(0),
             Constraint::Length(right_width as u16),
+            Constraint::Length(label.width() as u16),
         ])
         .areas(footer_area);
         let style = Style::default().bg(bg);
         frame.render_widget(Paragraph::new(left_line).style(style), left);
-        frame.render_widget(Paragraph::new(label).style(style), middle);
+        frame.buffer_mut().set_style(gap, style);
         frame.render_widget(Paragraph::new(right_line).style(style), right);
+        frame.render_widget(Paragraph::new(label).style(style), attach);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::diff::opencode::Session;
+    use ratatui::backend::TestBackend;
+
+    fn session() -> Session {
+        Session {
+            id: "session_123456789".into(),
+            title: Some("缓存更新与中文标题".into()),
+        }
+    }
+
+    fn footer(width: u16, search_state: &SearchState) -> String {
+        let session = session();
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        let data = FooterData {
+            filename: "目录/很长的中文文件名称以及更多内容.rs",
+            commit_ref: "feature/refresh-reviews",
+            pr_info: None,
+            watching: true,
+            attach: Attach {
+                session: Some(&session),
+                active: Some(false),
+            },
+            line_stats_added: 18,
+            line_stats_removed: 4,
+            hunk_count: 1,
+            focused_hunk: Some(0),
+            search_state,
+            area_width: width,
+        };
+        let frame = terminal
+            .draw(|frame| render_footer(frame, frame.area(), data))
+            .unwrap();
+        if width == 220 {
+            assert_eq!(frame.buffer[(110, 0)].bg, theme::get().ui.bg);
+        }
+        frame.buffer.content.iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn chinese_widths_and_attach_status_columns_are_stable() {
+        let session = session();
+        let session = Some(&session);
+        for width in 0..=64 {
+            assert!(truncate_path("目录/中文文件名.rs", width).width() <= width);
+            let reference = attach_line(
+                Attach {
+                    session,
+                    active: None,
+                },
+                width,
+            );
+            for active in [None, Some(false), Some(true)] {
+                let line = attach_line(Attach { session, active }, width);
+                assert!(line.width() <= width);
+                assert_eq!(line.width(), reference.width());
+                if width >= 22 {
+                    assert_eq!(&line.spans[..3], &reference.spans[..3]);
+                    assert_eq!(line.spans[3].width(), 8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_branches_leave_attach_and_review_navigation_visible() {
+        for width in [220, 120, 100, 90, 80, 75, 64, 33, 22] {
+            let text = footer(width, &SearchState::default());
+            assert!(text.contains("[23456789]") && text.ends_with("○ Idle  "));
+            if width >= 64 {
+                assert!(text.contains("(1/1 hunk)") && text.contains("? help"));
+            }
+            if width == 120 {
+                assert!(text.contains("OpenCode Attach:"));
+                assert!(text.replace(' ', "").contains("[23456789]缓存更新"));
+            }
+        }
+        for query in ["中文".into(), "中文".repeat(80)] {
+            let search = SearchState {
+                mode: SearchMode::InputForward,
+                query,
+                ..Default::default()
+            };
+            let text = footer(80, &search).replace(' ', "");
+            assert!(text.starts_with("/中文"));
+            assert_eq!(text.contains("[23456789]"), search.query.width() < 80);
+        }
     }
 }

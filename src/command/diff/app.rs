@@ -60,6 +60,7 @@ fn leave_tui(writer: &mut impl Write, mouse: bool) -> io::Result<()> {
 }
 
 use super::annotation::{AnnotationEditor, AnnotationEditorResult};
+use super::chat::Chat;
 use super::coordinates::{extract_selected_text, PanelLayout};
 use super::git::{
     get_current_branch, load_file_diffs, load_pr_file_diffs, load_single_commit_diffs,
@@ -379,29 +380,6 @@ fn pick_session(action: SessionAction) -> Modal {
     })
 }
 
-fn open_session(
-    terminal: &mut Terminal<CrosstermBackend<impl Write>>,
-    mouse: bool,
-    session: Option<&opencode::Session>,
-) -> io::Result<Option<Modal>> {
-    let Some(session) = session else {
-        return Ok(Some(pick_session(SessionAction::Open)));
-    };
-
-    terminal.show_cursor()?;
-    leave_tui(terminal.backend_mut(), mouse)?;
-    let result = opencode::run_tui(&session.id);
-    enter_tui(terminal.backend_mut(), mouse)?;
-    terminal.clear()?;
-
-    let message = match result {
-        Ok(status) if status.success() => return Ok(None),
-        Ok(status) => format!("OpenCode failed ({status})"),
-        Err(error) => format!("Could not open OpenCode: {error}"),
-    };
-    Ok(Some(Modal::info("OpenCode", message)))
-}
-
 fn send_review(session: Option<&opencode::Session>, text: String) -> Modal {
     let Some(session) = session else {
         return pick_session(SessionAction::Send(text));
@@ -416,21 +394,29 @@ fn send_review(session: Option<&opencode::Session>, text: String) -> Modal {
 fn render_overlay(
     frame: &mut Frame,
     modal: Option<&Modal>,
-    session: Option<&opencode::Session>,
+    chat: &mut Chat,
     queued_at: Option<Instant>,
 ) {
     if let Some(modal) = modal {
         modal.render(frame);
+    } else if chat.is_open() {
+        chat.render(frame);
     } else if queued_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
         let area = frame.area();
-        let footer = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
         let t = theme::get();
-        let label = session.map(opencode::Session::label).unwrap_or_default();
+        let footer = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
+        let message = " Review queued in OpenCode ";
+        let label = super::render::attach_line(
+            chat.attach(),
+            usize::from(area.width).saturating_sub(message.len()),
+        );
+        frame.render_widget(ratatui::widgets::Clear, footer);
         frame.render_widget(
-            ratatui::widgets::Paragraph::new(format!(" Review queued in OpenCode {label} "))
+            ratatui::widgets::Paragraph::new(message)
                 .style(Style::default().fg(t.ui.text_primary).bg(t.ui.bg)),
             footer,
         );
+        frame.render_widget(label.right_aligned(), footer);
     }
 }
 
@@ -493,20 +479,24 @@ fn run_app_internal(
     };
 
     let mut active_modal: Option<Modal> = None;
-    let mut bar_cursor = false;
+    let mut cursor_style = SetCursorStyle::DefaultUserShape;
     let mut annotation_editor: Option<AnnotationEditor> = None;
     let mut pending_events: VecDeque<Event> = VecDeque::new();
     let mut print_annotations_on_exit = false;
-    let mut session = None;
+    let mut chat = Chat::default();
     let mut queued_at = None;
 
     'main: loop {
+        chat.tick();
         if let Some(result) = active_modal.as_ref().and_then(Modal::opencode_result) {
             active_modal = match result {
                 Ok(OpenCodeUpdate::Sessions { sessions, action }) => Some(if sessions.is_empty() {
-                    Modal::info("OpenCode", "No sessions found for this project.")
+                    Modal::info(
+                        "OpenCode",
+                        "当前项目没有会话，请先在 OpenCode 中创建会话。",
+                    )
                 } else {
-                    Modal::opencode_sessions(sessions, session.as_ref(), action)
+                    Modal::opencode_sessions(sessions, chat.attach().session, action)
                 }),
                 Ok(OpenCodeUpdate::Queued) => {
                     // Keep an immediate draft open through selection and any errors.
@@ -525,19 +515,24 @@ fn run_app_internal(
             Some(ModalContent::GlobalSearch { state, .. }) => Some(state.mode),
             _ => None,
         };
-        let inserting = search_mode == Some(GlobalSearchMode::LineInsert);
-        if inserting != bar_cursor {
-            let style = if inserting {
-                SetCursorStyle::SteadyBar
-            } else {
-                SetCursorStyle::DefaultUserShape
-            };
+        let style = if search_mode == Some(GlobalSearchMode::LineInsert) || chat.inserting() {
+            SetCursorStyle::SteadyBar
+        } else if chat.is_open() {
+            SetCursorStyle::SteadyBlock
+        } else {
+            SetCursorStyle::DefaultUserShape
+        };
+        if std::mem::discriminant(&style) != std::mem::discriminant(&cursor_style) {
             execute!(terminal.backend_mut(), style)?;
-            bar_cursor = inserting;
+            cursor_style = style;
         }
 
         // Drafts and search results refer to the comparison that was open at creation.
-        if state.needs_reload && annotation_editor.is_none() && search_mode.is_none() {
+        if state.needs_reload
+            && annotation_editor.is_none()
+            && search_mode.is_none()
+            && !chat.is_open()
+        {
             let review = if let Some(ref pr) = pr_info {
                 match pr.refresh().and_then(|updated| {
                     let files = load_pr_file_diffs(&updated)?;
@@ -565,8 +560,8 @@ fn run_app_internal(
 
         if state.file_diffs.is_empty() {
             terminal.draw(|frame| {
-                render_empty_state(frame, state.watching, session.as_ref());
-                render_overlay(frame, active_modal.as_ref(), session.as_ref(), queued_at);
+                render_empty_state(frame, state.watching, chat.attach());
+                render_overlay(frame, active_modal.as_ref(), &mut chat, queued_at);
             })?;
         } else {
             // Use cached side_by_side (avoids recomputing diff every frame during drag etc.)
@@ -630,8 +625,8 @@ fn run_app_internal(
                     state.total_added,
                     state.total_removed,
                     annotation_editor.as_ref(),
-                    active_modal.is_none() && !state.search_state.is_active(),
-                    session.as_ref(),
+                    active_modal.is_none() && !state.search_state.is_active() && !chat.is_open(),
+                    chat.attach(),
                 );
                 row_offset.set(offset);
                 *rects_cell.borrow_mut() = rects;
@@ -643,6 +638,7 @@ fn run_app_internal(
                     && !state.is_dragging
                     && annotation_editor.is_none()
                     && active_modal.is_none()
+                    && !chat.is_open()
                 {
                     let t = theme::get();
                     let term = frame.area();
@@ -717,7 +713,7 @@ fn run_app_internal(
                 *gaps_cell.borrow_mut() = gaps;
                 // Editor is rendered inline by render_diff above; only the modal
                 // (annotations list, file picker, etc.) sits on top of everything.
-                render_overlay(frame, active_modal.as_ref(), session.as_ref(), queued_at);
+                render_overlay(frame, active_modal.as_ref(), &mut chat, queued_at);
             })?;
             state.viewport = viewport;
             state.overview = overview;
@@ -737,6 +733,10 @@ fn run_app_internal(
             let visible_height = terminal.size()?.height.saturating_sub(2) as usize;
 
             match current_event {
+                Event::Key(key) if chat.is_open() && key.kind == KeyEventKind::Press => {
+                    chat.handle_key(key);
+                }
+                Event::Mouse(_) if chat.is_open() => {}
                 Event::Key(key)
                     if key.kind == KeyEventKind::Press && state.search_state.is_active() =>
                 {
@@ -796,7 +796,7 @@ fn run_app_internal(
                                     editor.target,
                                     &editor.content(),
                                 );
-                                active_modal = Some(send_review(session.as_ref(), text));
+                                active_modal = Some(send_review(chat.attach().session, text));
                             }
                             AnnotationEditorResult::Save => {
                                 let content = editor.content();
@@ -920,16 +920,15 @@ fn run_app_internal(
                                     session: selected,
                                     action,
                                 } => {
-                                    session = Some(selected);
+                                    chat.bind(selected);
                                     active_modal = match action {
                                         SessionAction::Select => None,
-                                        SessionAction::Open => open_session(
-                                            &mut terminal,
-                                            options.mouse,
-                                            session.as_ref(),
-                                        )?,
+                                        SessionAction::Open => {
+                                            chat.open();
+                                            None
+                                        }
                                         SessionAction::Send(text) => {
-                                            Some(send_review(session.as_ref(), text))
+                                            Some(send_review(chat.attach().session, text))
                                         }
                                     };
                                 }
@@ -1680,7 +1679,10 @@ fn run_app_internal(
                             active_modal = Some(if state.annotations.is_empty() {
                                 Modal::info("OpenCode", "No annotations to send.")
                             } else {
-                                send_review(session.as_ref(), state.format_annotations_for_export())
+                                send_review(
+                                    chat.attach().session,
+                                    state.format_annotations_for_export(),
+                                )
                             });
                         }
                         KeyCode::Char('y') => {
@@ -1709,8 +1711,9 @@ fn run_app_internal(
                         }
                         KeyCode::Char('e') if key.modifiers.is_empty() => {
                             queued_at = None;
-                            active_modal =
-                                open_session(&mut terminal, options.mouse, session.as_ref())?;
+                            if !chat.open() {
+                                active_modal = Some(pick_session(SessionAction::Open));
+                            }
                         }
                         KeyCode::Char('o') => {
                             if let Some(ref pr) = pr_info {
@@ -1798,7 +1801,7 @@ fn run_app_internal(
                                             },
                                             KeyBind {
                                                 key: "e",
-                                                description: "Enter OpenCode session (/exit to return)",
+                                                description: "打开会话聊天（按两次 Esc 返回）",
                                             },
                                             KeyBind {
                                                 key: "o",
@@ -1927,7 +1930,7 @@ fn run_app_internal(
                                             },
                                             KeyBind {
                                                 key: "S",
-                                                description: "Select or switch OpenCode session",
+                                                description: "选择或切换 OpenCode 会话",
                                             },
                                         ],
                                     },

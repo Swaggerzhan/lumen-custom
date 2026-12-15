@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+
+pub(super) mod feed;
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Session {
@@ -13,11 +15,14 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn label(&self) -> String {
+    pub(super) fn short_id(&self) -> &str {
         let id = &self.id;
-        let suffix = id.get(id.len().saturating_sub(8)..).unwrap_or(id);
-        let title = self.title.as_deref().unwrap_or("Untitled");
-        format!("[{suffix}] {title}")
+        id.get(id.len().saturating_sub(8)..).unwrap_or(id)
+    }
+
+    pub(super) fn label(&self) -> String {
+        let title = self.title.as_deref().unwrap_or("未命名会话");
+        format!("[{}] {title}", self.short_id())
     }
 }
 
@@ -43,34 +48,16 @@ struct Cursor {
 }
 
 pub(super) fn list_sessions() -> Result<Vec<Session>, String> {
-    let directory = std::env::current_dir()
-        .map_err(|error| format!("Could not determine the current directory: {error}"))?;
+    let directory =
+        std::env::current_dir().map_err(|error| format!("无法获取当前目录：{error}"))?;
     list_sessions_at(&directory, |path| {
         api_output(api_command(&directory, "get", path, None).output())
     })
 }
 
-pub(super) fn run_tui(session_id: &str) -> io::Result<ExitStatus> {
-    let mut command = Command::new("opencode");
-    command.args(["--session", session_id]);
-
-    // The interactive client must not write into Lumen's captured review output.
-    #[cfg(unix)]
-    {
-        use std::io::IsTerminal;
-        if !io::stdin().is_terminal() {
-            command.stdin(std::fs::File::open("/dev/tty")?);
-        }
-        if !io::stdout().is_terminal() {
-            command.stdout(std::fs::OpenOptions::new().write(true).open("/dev/tty")?);
-        }
-    }
-    command.status()
-}
-
 pub(super) fn send_annotations(session_id: &str, text: &str) -> Result<(), String> {
-    let directory = std::env::current_dir()
-        .map_err(|error| format!("Could not determine the current directory: {error}"))?;
+    let directory =
+        std::env::current_dir().map_err(|error| format!("无法获取当前目录：{error}"))?;
     api_output(prompt_command(&directory, session_id, text)?.output()).map(|_| ())
 }
 
@@ -80,11 +67,11 @@ fn list_sessions_at(
 ) -> Result<Vec<Session>, String> {
     let directory = directory
         .to_str()
-        .ok_or_else(|| "OpenCode requires a UTF-8 working directory".to_string())?;
+        .ok_or_else(|| "OpenCode 要求工作目录路径使用 UTF-8 编码".to_string())?;
     let location_path = query_path("/api/location", &[("location[directory]", directory)]);
-    let location: Location = parse_response(&get(&location_path)?, "location")?;
+    let location: Location = parse_response(&get(&location_path)?, "项目信息")?;
     if !Path::new(&location.project.directory).is_absolute() {
-        return Err("OpenCode returned an invalid project directory".to_string());
+        return Err("OpenCode 返回的项目目录无效".to_string());
     }
 
     // Changing Git origin can change the project ID without moving the checkout.
@@ -99,13 +86,13 @@ fn list_sessions_at(
     let mut sessions = Vec::new();
     let mut cursors = HashSet::new();
     loop {
-        let page: SessionPage = parse_response(&get(&path)?, "session list")?;
+        let page: SessionPage = parse_response(&get(&path)?, "会话列表")?;
         sessions.extend(page.data);
         let Some(cursor) = page.cursor.next else {
             return Ok(sessions);
         };
         if cursor.is_empty() || !cursors.insert(cursor.clone()) {
-            return Err("OpenCode returned an empty or repeated pagination cursor".to_string());
+            return Err("OpenCode 返回的分页游标为空或重复".to_string());
         }
         // OpenCode cursors carry the original filters and ordering.
         path = query_path("/api/session", &[("cursor", &cursor)]);
@@ -118,21 +105,40 @@ fn query_path(path: &str, query: &[(&str, &str)]) -> String {
     format!("{path}?{}", url.query().unwrap_or_default())
 }
 
-fn prompt_command(directory: &Path, session_id: &str, text: &str) -> Result<Command, String> {
+fn session_path(session_id: &str, resource: &str) -> Result<String, String> {
     if session_id.is_empty() || matches!(session_id, "." | "..") {
-        return Err("Invalid OpenCode session ID".to_string());
+        return Err("OpenCode 会话 ID 无效".to_string());
     }
     let mut url = reqwest::Url::parse("http://localhost/api/session").expect("valid constant URL");
     url.path_segments_mut()
         .expect("constant URL supports path segments")
         .push(session_id)
-        .push("prompt");
-    let payload = serde_json::json!({
-        "text": format!("User Review 意见如下：\n\n{text}"),
-        "delivery": "queue"
-    })
-    .to_string();
-    Ok(api_command(directory, "post", url.path(), Some(&payload)))
+        .push(resource);
+    Ok(url.path().to_owned())
+}
+
+fn prompt_command(directory: &Path, session_id: &str, text: &str) -> Result<Command, String> {
+    let review = format!("User Review 意见如下：\n\n{text}");
+    queued_prompt(directory, session_id, &review, None)
+}
+
+fn queued_prompt(
+    directory: &Path,
+    session_id: &str,
+    text: &str,
+    id: Option<&str>,
+) -> Result<Command, String> {
+    let path = session_path(session_id, "prompt")?;
+    let mut payload = serde_json::json!({"text": text, "delivery": "queue"});
+    if let Some(id) = id {
+        payload["id"] = id.into();
+    }
+    Ok(api_command(
+        directory,
+        "post",
+        &path,
+        Some(&payload.to_string()),
+    ))
 }
 
 fn api_command(directory: &Path, method: &str, path: &str, payload: Option<&str>) -> Command {
@@ -153,9 +159,9 @@ fn api_command(directory: &Path, method: &str, path: &str, payload: Option<&str>
 fn api_output(output: io::Result<Output>) -> Result<Vec<u8>, String> {
     let output = output.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            "OpenCode v2 CLI not found; ensure opencode is on PATH".to_string()
+            "找不到 OpenCode v2 命令行工具，请检查 PATH 中是否有 opencode".to_string()
         } else {
-            format!("Could not run opencode api: {error}")
+            format!("无法运行 opencode api：{error}")
         }
     })?;
     if output.status.success() {
@@ -176,7 +182,7 @@ fn api_output(output: io::Result<Output>) -> Result<Vec<u8>, String> {
         .map(|status| format!("; HTTP {status}"))
         .unwrap_or_default();
     Err(format!(
-        "OpenCode API request failed ({}{http_status})",
+        "OpenCode API 请求失败（{}{http_status}）",
         output.status
     ))
 }
@@ -184,7 +190,7 @@ fn api_output(output: io::Result<Output>) -> Result<Vec<u8>, String> {
 fn parse_response<T: DeserializeOwned>(bytes: &[u8], kind: &str) -> Result<T, String> {
     serde_json::from_slice(bytes).map_err(|error| {
         format!(
-            "OpenCode returned an invalid {kind} response (line {}, column {})",
+            "OpenCode 返回的{kind}格式无效（第 {} 行，第 {} 列）",
             error.line(),
             error.column()
         )
@@ -264,7 +270,7 @@ mod tests {
                     .into_bytes())
             })
             .unwrap_err();
-            assert!(error.contains("pagination cursor"));
+            assert!(error.contains("分页游标"));
         }
     }
 
@@ -301,7 +307,7 @@ mod tests {
                 Ok(responses.next().unwrap().as_bytes().to_vec())
             })
             .unwrap_err();
-            assert!(error.contains("invalid session list response"));
+            assert!(error.contains("会话列表格式无效"));
         }
     }
 
@@ -359,9 +365,9 @@ mod tests {
     #[test]
     fn reports_spawn_errors() {
         let missing = api_output(Err(io::Error::from(io::ErrorKind::NotFound))).unwrap_err();
-        assert!(missing.contains("opencode is on PATH"));
+        assert!(missing.contains("PATH 中是否有 opencode"));
         let denied = api_output(Err(io::Error::from(io::ErrorKind::PermissionDenied))).unwrap_err();
-        assert!(denied.contains("Could not run opencode api"));
+        assert!(denied.contains("无法运行 opencode api"));
     }
 
     #[cfg(unix)]
@@ -386,7 +392,7 @@ mod tests {
             stderr: b"exception: private annotation".to_vec(),
         }))
         .unwrap_err();
-        assert!(error.contains("OpenCode API request failed"));
+        assert!(error.contains("OpenCode API 请求失败"));
         assert!(!error.contains("private"));
     }
 

@@ -164,69 +164,82 @@ impl<'a> AnnotationEditor<'a> {
     pub(super) fn layout(&self, panel: Rect, focused: bool) -> EditorLayout<'_> {
         let width = usize::from(panel.width.saturating_sub(EDITOR_PADDING).max(1));
         let height = usize::from(panel.height.saturating_sub(3)); // Borders and hint.
-        let cursor = self.textarea.cursor();
-        let selection = self.textarea.selection_range();
-        let ui = &theme::get().ui;
-        let tab = " ".repeat(usize::from(self.textarea.tab_length()).max(1));
-        let mut rows = Vec::new();
-        let mut cursor_row = 0;
-        let mut cursor_col = 0;
-
-        for (row, text) in self.textarea.lines().iter().enumerate() {
-            let mut line = Line::default();
-            let mut cells = 0;
-            let mut col = 0;
-            // An end-of-line cursor needs its own cell, even on an exactly full row.
-            let end_cell = (cursor.0 == row && cursor.1 == text.chars().count())
-                || selection.is_some_and(|(start, end)| start.0 <= row && row < end.0);
-            let span = Span::raw(text.as_str());
-            for symbol in span
-                .styled_graphemes(Style::default())
-                .map(|g| g.symbol)
-                .chain(end_cell.then_some(" "))
-            {
-                // TextArea indexes characters; the terminal displays graphemes in cells.
-                let next = col + symbol.chars().count();
-                let symbol = if symbol == "\t" {
-                    &tab[cells % tab.len()..]
-                } else {
-                    symbol
-                };
-                let size = Span::raw(symbol).width();
-                if cells > 0 && cells + size > width {
-                    rows.push(std::mem::take(&mut line));
-                    cells = 0;
-                }
-                if cursor.0 == row && (col..next).contains(&cursor.1) {
-                    cursor_row = rows.len();
-                    cursor_col = cells;
-                }
-                let selected =
-                    selection.is_some_and(|(start, end)| (start..end).contains(&(row, col)));
-                let style = if selected {
-                    Style::default().bg(ui.selection_bg).fg(ui.selection_fg)
-                } else {
-                    Style::default()
-                };
-                if let Some(last) = line.spans.last_mut().filter(|s| s.style == style) {
-                    last.content.to_mut().push_str(symbol);
-                } else {
-                    line.push_span(Span::styled(symbol.to_owned(), style));
-                }
-                cells += size;
-                col = next;
-            }
-            rows.push(line);
-        }
-
-        let top = (cursor_row + 1).saturating_sub(height);
+        let (rows, cursor) = layout_input(&self.textarea, width, height, focused);
         EditorLayout {
             editor: self,
-            rows: rows.into_iter().skip(top).take(height).collect(),
-            cursor: (focused && height > 0)
-                .then(|| Position::new(cursor_col as u16, (cursor_row - top) as u16)),
+            rows,
+            cursor,
         }
     }
+}
+
+/// Wrap a draft into terminal cells without changing its text or character cursor.
+pub(super) fn layout_input(
+    textarea: &TextArea<'_>,
+    width: usize,
+    height: usize,
+    focused: bool,
+) -> (Vec<Line<'static>>, Option<Position>) {
+    let cursor = textarea.cursor();
+    let selection = textarea.selection_range();
+    let ui = &theme::get().ui;
+    let tab = " ".repeat(usize::from(textarea.tab_length()).max(1));
+    let mut rows = Vec::new();
+    let mut cursor_row = 0;
+    let mut cursor_col = 0;
+
+    for (row, text) in textarea.lines().iter().enumerate() {
+        let mut line = Line::default();
+        let mut cells = 0;
+        let mut col = 0;
+        // An end-of-line cursor needs its own cell, even on an exactly full row.
+        let end_cell = (cursor.0 == row && cursor.1 == text.chars().count())
+            || selection.is_some_and(|(start, end)| start.0 <= row && row < end.0);
+        let span = Span::raw(text.as_str());
+        for symbol in span
+            .styled_graphemes(Style::default())
+            .map(|g| g.symbol)
+            .chain(end_cell.then_some(" "))
+        {
+            // TextArea indexes characters; the terminal displays graphemes in cells.
+            let next = col + symbol.chars().count();
+            let symbol = if symbol == "\t" {
+                &tab[cells % tab.len()..]
+            } else {
+                symbol
+            };
+            let size = Span::raw(symbol).width();
+            if cells > 0 && cells + size > width {
+                rows.push(std::mem::take(&mut line));
+                cells = 0;
+            }
+            if cursor.0 == row && (col..next).contains(&cursor.1) {
+                cursor_row = rows.len();
+                cursor_col = cells;
+            }
+            let selected = selection.is_some_and(|(start, end)| (start..end).contains(&(row, col)));
+            let style = if selected {
+                Style::default().bg(ui.selection_bg).fg(ui.selection_fg)
+            } else {
+                Style::default()
+            };
+            if let Some(last) = line.spans.last_mut().filter(|s| s.style == style) {
+                last.content.to_mut().push_str(symbol);
+            } else {
+                line.push_span(Span::styled(symbol.to_owned(), style));
+            }
+            cells += size;
+            col = next;
+        }
+        rows.push(line);
+    }
+
+    let top = (cursor_row + 1).saturating_sub(height);
+    (
+        rows.into_iter().skip(top).take(height).collect(),
+        (focused && height > 0)
+            .then(|| Position::new(cursor_col as u16, (cursor_row - top) as u16)),
+    )
 }
 
 impl EditorLayout<'_> {

@@ -6,9 +6,9 @@ use ratatui::{
 };
 
 use crate::command::diff::annotation::{annotation_top_border, AnnotationEditor, EditorLayout};
+use crate::command::diff::chat::Attach;
 use crate::command::diff::context::{compute_context_lines, ContextLine};
 use crate::command::diff::highlight::{highlight_line_spans, FileHighlighter};
-use crate::command::diff::opencode::Session;
 use crate::command::diff::search::{MatchPanel, SearchState};
 use crate::command::diff::state::{
     Annotation, AnnotationTarget, DiffOverview, DiffViewport, TreeCache,
@@ -87,7 +87,7 @@ use crate::command::diff::types::{
 };
 use crate::command::diff::PrInfo;
 
-use super::footer::{render_footer, FooterData};
+use super::footer::{attach_line, render_footer, FooterData};
 use super::sidebar::{render_overview, render_sidebar};
 
 /// Render the header bar for stacked diff mode showing commit info with navigation arrows
@@ -929,16 +929,18 @@ impl DiffLineStyle {
     }
 }
 
-pub fn render_empty_state(frame: &mut Frame, watching: bool, session: Option<&Session>) {
+pub fn render_empty_state(frame: &mut Frame, watching: bool, attach: Attach<'_>) {
     let watch_hint = if watching {
         " (watching for changes...)"
     } else {
         ""
     };
-    let mut block = Block::default().title(" Git Review ").borders(Borders::ALL);
-    if let Some(session) = session {
-        block = block.title_bottom(format!(" S: {} ", session.label()));
-    }
+    let block = Block::default()
+        .title(" Git Review ")
+        .borders(Borders::ALL)
+        .title_bottom(
+            attach_line(attach, frame.area().width.saturating_sub(2) as usize).right_aligned(),
+        );
     let msg = Paragraph::new(format!("No changes detected.{}", watch_hint)).block(block);
     frame.render_widget(msg, frame.area());
 }
@@ -1272,7 +1274,7 @@ pub fn render_diff<'a>(
     total_removed: usize,
     editor: Option<&AnnotationEditor>,
     editor_focused: bool,
-    session: Option<&Session>,
+    attach: Attach<'_>,
 ) -> (usize, Vec<(usize, usize)>, Vec<(u64, Rect)>, Option<Rect>) {
     let area = frame.area();
     let t = theme::get();
@@ -1368,7 +1370,7 @@ pub fn render_diff<'a>(
                 commit_ref,
                 pr_info,
                 watching,
-                session,
+                attach,
                 line_stats_added: 0,
                 line_stats_removed: 0,
                 hunk_count: 0,
@@ -2103,7 +2105,7 @@ pub fn render_diff<'a>(
             commit_ref,
             pr_info,
             watching,
-            session,
+            attach,
             line_stats_added: overview.added,
             line_stats_removed: overview.removed,
             hunk_count,
@@ -2119,9 +2121,39 @@ pub fn render_diff<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::diff::opencode::Session;
     use crate::command::diff::state::CursorLine;
     use crate::command::diff::{diff_algo::compute_side_by_side, types::FileStatus};
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn empty_state_keeps_attach_visible_on_narrow_screens() {
+        let session = Session {
+            id: "session_123456789".into(),
+            title: Some("缓存更新".into()),
+        };
+        for width in [9, 24, 80] {
+            for session in [None, Some(&session)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, 4)).unwrap();
+                let attach = Attach {
+                    session,
+                    active: Some(false),
+                };
+                let frame = terminal
+                    .draw(|frame| render_empty_state(frame, true, attach))
+                    .unwrap();
+                let bottom: String = frame.buffer.content[3 * width as usize..]
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                assert!(bottom.contains(if session.is_some() { "○" } else { "None" }));
+                if session.is_some() && width >= 24 {
+                    assert!(bottom.contains("[23456789]"));
+                }
+                assert_eq!(frame.buffer[(width - 1, 3)].symbol(), "┘");
+            }
+        }
+    }
 
     #[test]
     fn overview_tracks_visible_rows_without_moving_the_change_marks() {
@@ -2175,7 +2207,7 @@ mod tests {
                         0, 0, 0, &settings, 4, DiffFullscreen::None, &SearchState::default(),
                         "HEAD", None, None, &[], false, None, 0, 0, &rows, "git",
                         std::iter::empty(), &Selection::default(), &old, &new, 3, 2,
-                        editor, editor.is_some(), None,
+                        editor, editor.is_some(), Attach::default(),
                     );
                 })
                 .unwrap();
@@ -2243,7 +2275,7 @@ mod tests {
                             0, 0, 0, &settings, hunks.len(), DiffFullscreen::None,
                             &SearchState::default(), "HEAD", None, Some(focus), &hunks, false,
                             None, 0, 0, &rows, "git", std::iter::empty(), &Selection::default(),
-                            &old_hl, &new_hl, 0, 0, None, false, None,
+                            &old_hl, &new_hl, 0, 0, None, false, Attach::default(),
                         );
                     })
                     .unwrap();
@@ -2311,7 +2343,8 @@ mod tests {
                         0, 0, 0,
                         &settings, 1, DiffFullscreen::None, &SearchState::default(), "HEAD", None,
                         Some(0), &[0], false, None, 0, 0, &rows, "git", std::iter::empty(),
-                        &Selection::default(), &old, &new, 200, 0, Some(&editor), true, None,
+                        &Selection::default(), &old, &new, 200, 0, Some(&editor), true,
+                        Attach::default(),
                     );
                     assert_eq!(rect, Some(Rect::new(1, expected_y, 78, 6)));
                 })
