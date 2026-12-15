@@ -323,6 +323,18 @@ impl GlobalSearchState {
         spans
     }
 
+    pub fn move_query_left(&mut self) {
+        if let Some(c) = self.query[..self.query_cursor].chars().next_back() {
+            self.query_cursor -= c.len_utf8();
+        }
+    }
+
+    pub fn move_query_right(&mut self) {
+        if let Some(c) = self.query[self.query_cursor..].chars().next() {
+            self.query_cursor += c.len_utf8();
+        }
+    }
+
     pub fn push_char(&mut self, c: char) {
         self.query.insert(self.query_cursor, c);
         self.query_cursor += c.len_utf8();
@@ -330,9 +342,9 @@ impl GlobalSearchState {
     }
 
     pub fn pop_char(&mut self) {
-        if let Some((prev, _)) = self.query[..self.query_cursor].char_indices().next_back() {
-            self.query.remove(prev);
-            self.query_cursor = prev;
+        if self.query_cursor > 0 {
+            self.move_query_left();
+            self.query.remove(self.query_cursor);
             self.refilter();
         }
     }

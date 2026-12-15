@@ -251,13 +251,22 @@ esac
         assert run(*tmux, "display-message", "-pt", "review", "#{mouse_any_flag}").strip() == "0"
         at(30, "A-032A-032", *("j" * 32))
 
-        def selected(position, code, insert=True):
-            def matches(text, _):
-                prompt = next((line for line in text.splitlines() if "❯ ijk" in line), "")
-                return (f"{position}/3" in prompt and ("ijk▏" in prompt) == insert
-                        and f"▸ task.txt: {code}" in text
-                        and f"▌   {position} {code}" in text)
-            wait(f"search result {code}, insert={insert}", matches)
+        def prompt_at(text, query, cursor, counter=""):
+            for y, line in enumerate(text.splitlines()):
+                if f"❯ {query} " not in line or counter not in line:
+                    continue
+                actual = run(*tmux, "display-message", "-pt", "review",
+                             "#{cursor_flag} #{cursor_x} #{cursor_y}").strip()
+                if cursor is None:
+                    return actual.startswith("0 ")
+                x = line.index("❯ ") + 2 + cursor
+                return actual == f"1 {x} {y}"
+            return False
+
+        def selected(position, code, cursor=3):
+            wait(f"search result {code}, cursor={cursor}", lambda text, _:
+                 prompt_at(text, "ijk", cursor, f"{position}/3")
+                 and f"▸ task.txt: {code}" in text and f"▌   {position} {code}" in text)
 
         keys("Space", "f", "l", "x")
         wait("line search waits for a command", lambda text, _:
@@ -269,36 +278,42 @@ esac
         keys("Up", "C-n")
         selected(1, "ijk-first")
         keys("Escape")
-        selected(1, "ijk-first", False)
+        selected(1, "ijk-first", None)
         keys("j", "j", "k")
-        selected(2, "ijk-second", False)
-        keys("i")
+        selected(2, "ijk-second", None)
+        keys("h", "h", "l", "i")
+        selected(2, "ijk-second", 2)
+        keys("Left", "Left", "Left", "Right")
+        selected(2, "ijk-second", 1)
+        keys("Right", "Right")
         selected(2, "ijk-second")
         keys("Escape")
-        selected(2, "ijk-second", False)
+        selected(2, "ijk-second", None)
         at(30, "A-032A-032", "Escape")
 
         # Enter from the sidebar selects the new file and focuses its reading cursor.
         at(2, "ijk-second", "1", "Space", "f", "l", "i", "ijk", "Down", "Enter")
         keys("Space", "f", "l", "i", "004", "Escape")
-        wait("keep the query in command mode", lambda text, _: "❯ 004 " in text)
-        keys("A", "BSpace", "前", "BSpace", "A")
-        wait("prepend before the query", lambda text, _: "❯ A▏004" in text)
+        wait("keep the query in command mode", lambda text, _: prompt_at(text, "004", None))
+        keys("A", "BSpace", "前")
+        wait("cursor after a wide character", lambda text, _: prompt_at(text, "前004", 2))
+        keys("BSpace", "A")
+        wait("prepend before the query", lambda text, _: prompt_at(text, "A004", 1))
         keys("Escape")
-        wait("keep the prefix", lambda text, _: "❯ A004 " in text)
+        wait("keep the prefix", lambda text, _: prompt_at(text, "A004", None))
         keys("i", "-")
         wait("unchanged New line after deletions", lambda text, _:
-             "❯ A-▏004" in text and "▸ ../a.txt: A-004" in text
+             prompt_at(text, "A-004", 2) and "▸ ../a.txt: A-004" in text
              and "▌   2 A-004" in text and "A-002" not in text)
         keys("Escape")
-        wait("normal mode", lambda text, _: "❯ A-004 " in text)
+        wait("normal mode", lambda text, _: prompt_at(text, "A-004", None))
         at(1, "A-004A-004", "Enter")
         at(2, "A-002", "C-w", "h", "Enter")
 
         keys("Space", "f", "l", "A", "A-002")
         wait("removed line excluded", lambda text, _: "no matches" in text and "0/0" in text)
         keys("Enter", "Escape")
-        wait("no jump without a match", lambda text, _: "❯ A-002 " in text)
+        wait("no jump without a match", lambda text, _: prompt_at(text, "A-002", None))
         at(2, "A-002", "q")
         keys("C-f", "A-002")
         wait("Ctrl+F still finds Old lines", lambda text, _: "a.txt:2  A-002" in text)
@@ -322,14 +337,14 @@ esac
         at(14, "A-012changed-12", "N")
         at(15, "A-013changed-13", "Up")
         at(14, "A-012changed-12", "Down")
-        at(2, "A-002", "M")  # Search moves the cursor, not the focused hunk.
-        at(7, "added-1", "m")
+        at(7, "added-1", "M")  # The search landed in the third hunk.
         keys("Escape")
         wait("search cleared", lambda text, _: "(2/3 hunks)" in text)
 
         # 40 rows of code: stay still on rows 11–30, then scroll by one.
         at(1, "A-001A-001", "g", "g")
         at(30, "A-028A-028", *("j" * 29))
+        wait("last hunk retained on context lines", lambda text, _: "(3/3 hunks)" in text)
         at(30, "A-029A-029", "j")
         at(30, "A-038A-038", *("j" * 9))
         at(11, "A-019A-019", *("k" * 19))
@@ -337,6 +352,8 @@ esac
         keys("C-w", "h", "j")
         wait("tree focus", lambda _, cursor: not cursor)
         at(11, "A-018A-018", "C-w", "l")
+        at(8, "added-2", *("k" * 12))
+        wait("focus follows the cursor into the end of a hunk", lambda text, _: "(2/3 hunks)" in text)
         at(40, "A-106A-106", "G")
         note("review-insert", "new L106")
 

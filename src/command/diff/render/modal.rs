@@ -1489,6 +1489,8 @@ fn handle_line_search_key(
             state.mode = LineInsert;
         }
         (LineNormal, KeyCode::Esc | KeyCode::Char('q')) => return Some(ModalResult::Dismissed),
+        (LineInsert, KeyCode::Left) | (LineNormal, KeyCode::Char('h')) => state.move_query_left(),
+        (LineInsert, KeyCode::Right) | (LineNormal, KeyCode::Char('l')) => state.move_query_right(),
         (LineInsert, KeyCode::Down) | (LineNormal, KeyCode::Char('j')) => state.move_down(visible),
         (LineInsert, KeyCode::Up) | (LineNormal, KeyCode::Char('k')) => state.move_up(visible),
         (LineInsert, KeyCode::Backspace) => state.pop_char(),
@@ -1511,16 +1513,32 @@ fn render_line_prompt(frame: &mut Frame, area: Rect, state: &GlobalSearchState) 
     .areas(area);
     frame.render_widget(Line::styled("❯ ", ui.border_focused).bold(), prefix);
     frame.render_widget(counter, status);
+    if input.is_empty() {
+        return;
+    }
 
     let (before, after) = state.query.split_at(state.query_cursor);
+    let inserting = state.mode == GlobalSearchMode::LineInsert;
+    let (current, rest) = match after.chars().next() {
+        Some(c) => after.split_at(c.len_utf8()),
+        // The counter starts with a space, so a trailing caret need not displace text.
+        None if inserting && status.width > 0 => ("", ""),
+        None => (" ", ""),
+    };
     let mut query = Line::styled(before, ui.text_primary);
-    if state.mode == GlobalSearchMode::LineInsert {
-        query.push_span(Span::styled("▏", ui.border_focused));
+    let cell = Span::raw(current);
+    if inserting {
+        let max_x = usize::from(input.width).saturating_sub(cell.width());
+        let x = query.width().min(max_x) as u16;
+        frame.set_cursor_position((input.x + x, input.y));
+        query.push_span(cell);
+    } else {
+        query.push_span(cell.fg(ui.border_focused).reversed());
     }
     if query.width() > usize::from(input.width) {
         query = query.right_aligned();
     } else {
-        query.push_span(after);
+        query.push_span(rest);
     }
     frame.render_widget(query, input);
 }
@@ -2101,6 +2119,51 @@ fn calculate_keybindings_visible_height(terminal_height: u16, content_height: u1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_query_cursor_moves_across_utf8_in_both_modes() {
+        use ratatui::backend::TestBackend;
+        use std::path::Path;
+        use KeyCode::{Backspace, Char, Esc, Left, Right};
+
+        let mut state = GlobalSearchState::lines(&[], &Default::default(), Path::new(""));
+        let press = |state: &mut GlobalSearchState, keys: &[KeyCode]| {
+            for &code in keys {
+                handle_line_search_key(state, KeyEvent::new(code, KeyModifiers::NONE), 24);
+            }
+        };
+        press(&mut state, &[Char('h'), Char('i')]);
+        press(&mut state, &[Char('a'), Char('中'), Char('b')]);
+        press(&mut state, &[Esc, Char('h'), Char('h')]);
+        assert_eq!(state.query_cursor, 1);
+        // Exactly four cells for "a中b", between the prompt and result count.
+        let mut terminal = Terminal::new(TestBackend::new(11, 1)).unwrap();
+        let frame = terminal
+            .draw(|frame| render_line_prompt(frame, frame.area(), &state))
+            .unwrap();
+        let cursor = &frame.buffer[(3, 0)];
+        assert_eq!(cursor.symbol(), "中");
+        assert!(cursor.modifier.contains(Modifier::REVERSED));
+
+        press(&mut state, &[Char('l')]);
+        for (key, x) in [(Char('i'), 5), (Right, 6), (Left, 5), (Left, 3)] {
+            press(&mut state, &[key]);
+            let frame = terminal
+                .draw(|frame| render_line_prompt(frame, frame.area(), &state))
+                .unwrap();
+            for (col, text) in [(2, "a"), (3, "中"), (5, "b")] {
+                let cell = &frame.buffer[(col, 0)];
+                assert_eq!(cell.symbol(), text);
+                assert!(!cell.modifier.contains(Modifier::REVERSED));
+            }
+            terminal.backend_mut().assert_cursor_position((x, 0));
+        }
+        press(&mut state, &[Char('h'), Right, Backspace, Char('l')]);
+        assert_eq!(state.query, "ahlb");
+        assert_eq!(state.query_cursor, 3);
+        press(&mut state, &[Right, Right, Esc, Char('l')]);
+        assert_eq!(state.query_cursor, state.query.len());
+    }
 
     #[test]
     fn line_results_and_prompt_share_the_preview_background() {

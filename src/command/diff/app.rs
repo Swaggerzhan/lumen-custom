@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crossterm::{
+    cursor::SetCursorStyle,
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
         KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
@@ -63,6 +64,7 @@ use super::coordinates::{extract_selected_text, PanelLayout};
 use super::git::{
     get_current_branch, load_file_diffs, load_pr_file_diffs, load_single_commit_diffs,
 };
+use super::global_search::GlobalSearchMode;
 use super::highlight;
 use super::opencode;
 use super::render::modal::{OpenCodeTask, OpenCodeUpdate, SessionAction};
@@ -144,7 +146,7 @@ fn handle_navigation_chord(
         (PendingKey::Window | PendingKey::Space | PendingKey::SpaceF, _, _) => {}
         (_, KeyCode::Char(' '), KeyModifiers::NONE) => state.pending_key = PendingKey::Space,
         (_, KeyCode::Char('w'), KeyModifiers::CONTROL) => state.pending_key = PendingKey::Window,
-        (PendingKey::G, KeyCode::Char('g'), _) => state.viewport.move_to(0),
+        (PendingKey::G, KeyCode::Char('g'), _) => state.move_cursor_to(0),
         (_, KeyCode::Char('g'), _) => state.pending_key = PendingKey::G,
         _ => return Chord::Unhandled,
     }
@@ -491,6 +493,7 @@ fn run_app_internal(
     };
 
     let mut active_modal: Option<Modal> = None;
+    let mut bar_cursor = false;
     let mut annotation_editor: Option<AnnotationEditor> = None;
     let mut pending_events: VecDeque<Event> = VecDeque::new();
     let mut print_annotations_on_exit = false;
@@ -518,12 +521,23 @@ fn run_app_internal(
             state.needs_reload = true;
         }
 
+        let search_mode = match active_modal.as_ref().map(|modal| &modal.content) {
+            Some(ModalContent::GlobalSearch { state, .. }) => Some(state.mode),
+            _ => None,
+        };
+        let inserting = search_mode == Some(GlobalSearchMode::LineInsert);
+        if inserting != bar_cursor {
+            let style = if inserting {
+                SetCursorStyle::SteadyBar
+            } else {
+                SetCursorStyle::DefaultUserShape
+            };
+            execute!(terminal.backend_mut(), style)?;
+            bar_cursor = inserting;
+        }
+
         // Drafts and search results refer to the comparison that was open at creation.
-        let searching = matches!(
-            active_modal.as_ref().map(|modal| &modal.content),
-            Some(ModalContent::GlobalSearch { .. })
-        );
-        if state.needs_reload && annotation_editor.is_none() && !searching {
+        if state.needs_reload && annotation_editor.is_none() && search_mode.is_none() {
             let review = if let Some(ref pr) = pr_info {
                 match pr.refresh().and_then(|updated| {
                     let files = load_pr_file_diffs(&updated)?;
@@ -721,7 +735,6 @@ fn run_app_internal(
         // Process all pending events
         while let Some(current_event) = pending_events.pop_front() {
             let visible_height = terminal.size()?.height.saturating_sub(2) as usize;
-            let total_lines = state.total_lines();
 
             match current_event {
                 Event::Key(key)
@@ -738,7 +751,7 @@ fn run_app_internal(
                                 if let Some(line) =
                                     state.search_state.jump_to_first_match(state.viewport.top)
                                 {
-                                    state.viewport.move_to(line);
+                                    state.move_cursor_to(line);
                                 }
                             }
                         }
@@ -939,7 +952,7 @@ fn run_app_internal(
                                         line_no,
                                     ) {
                                         state.viewport.top = row;
-                                        state.viewport.place_at(row);
+                                        state.place_cursor_at(row);
                                     }
                                     active_modal = None;
                                 }
@@ -1159,7 +1172,7 @@ fn run_app_internal(
                                             SelectionMode::Character
                                         };
                                         let pos = CursorPosition { line, column };
-                                        state.viewport.place_at(line);
+                                        state.place_cursor_at(line);
                                         state.start_selection(panel, pos, mode);
                                     }
                                 }
@@ -1266,7 +1279,7 @@ fn run_app_internal(
                                         .saturating_sub((-scroll_delta) as usize);
                                 }
                             } else if in_diff {
-                                state.viewport.scroll_by(scroll_delta as isize, total_lines);
+                                state.scroll_by(scroll_delta as isize);
                             }
                         }
                         MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
@@ -1449,14 +1462,10 @@ fn run_app_internal(
                             }
                         }
                         KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            state
-                                .viewport
-                                .scroll_by((visible_height / 2) as isize, total_lines);
+                            state.scroll_by((visible_height / 2) as isize);
                         }
                         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            state
-                                .viewport
-                                .scroll_by(-((visible_height / 2) as isize), total_lines);
+                            state.scroll_by(-((visible_height / 2) as isize));
                         }
                         KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             if !state.file_diffs.is_empty() {
@@ -1513,7 +1522,7 @@ fn run_app_internal(
                                 && state.focused_panel == FocusedPanel::DiffView =>
                         {
                             if let Some(line) = state.search_state.find_next() {
-                                state.viewport.move_to(line);
+                                state.move_cursor_to(line);
                             }
                         }
                         KeyCode::Up
@@ -1521,7 +1530,7 @@ fn run_app_internal(
                                 && state.focused_panel == FocusedPanel::DiffView =>
                         {
                             if let Some(line) = state.search_state.find_prev() {
-                                state.viewport.move_to(line);
+                                state.move_cursor_to(line);
                             }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
@@ -1619,10 +1628,10 @@ fn run_app_internal(
                             }
                         }
                         KeyCode::PageDown => {
-                            state.viewport.scroll_by(20, total_lines);
+                            state.scroll_by(20);
                         }
                         KeyCode::PageUp => {
-                            state.viewport.scroll_by(-20, total_lines);
+                            state.scroll_by(-20);
                         }
                         KeyCode::Char(c @ ('m' | 'M'))
                             if matches!(
@@ -1719,7 +1728,8 @@ fn run_app_internal(
                             }
                         }
                         KeyCode::Char('G') => {
-                            state.viewport.move_to(total_lines.saturating_sub(1));
+                            let last = state.total_lines().saturating_sub(1);
+                            state.move_cursor_to(last);
                         }
                         KeyCode::Char('/') => {
                             // In-file incremental search (existing behavior).
@@ -1735,12 +1745,12 @@ fn run_app_internal(
                             if key.modifiers.is_empty() && state.search_state.has_query() =>
                         {
                             if let Some(line) = state.search_state.find_next() {
-                                state.viewport.move_to(line);
+                                state.move_cursor_to(line);
                             }
                         }
                         KeyCode::Char('N') if state.search_state.has_query() => {
                             if let Some(line) = state.search_state.find_prev() {
-                                state.viewport.move_to(line);
+                                state.move_cursor_to(line);
                             }
                         }
                         KeyCode::Char('?') => {

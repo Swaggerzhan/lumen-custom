@@ -936,6 +936,7 @@ impl AppState {
                 .len()
                 .checked_sub(1)
                 .map(|last| self.focused_hunk.unwrap_or(0).min(last));
+            self.focus_hunk_at_cursor();
         } else if self.file_diffs.is_empty() {
             self.viewport = DiffViewport::new(0);
             self.focused_hunk = None;
@@ -959,8 +960,38 @@ impl AppState {
 
     pub fn move_cursor(&mut self, delta: isize) {
         let last = self.total_lines().saturating_sub(1);
-        self.viewport
-            .move_to(self.viewport.cursor.saturating_add_signed(delta).min(last));
+        self.move_cursor_to(self.viewport.cursor.saturating_add_signed(delta).min(last));
+    }
+
+    pub fn move_cursor_to(&mut self, line: usize) {
+        self.viewport.move_to(line);
+        self.focus_hunk_at_cursor();
+    }
+
+    pub fn place_cursor_at(&mut self, line: usize) {
+        self.viewport.place_at(line);
+        self.focus_hunk_at_cursor();
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        let len = self.total_lines();
+        self.viewport.scroll_by(delta, len);
+        self.focus_hunk_at_cursor();
+    }
+
+    /// Context lines keep the last review target. Never snap to the hunk start.
+    fn focus_hunk_at_cursor(&mut self) {
+        let cursor = self.viewport.cursor;
+        if self
+            .get_side_by_side()
+            .get(cursor)
+            .is_some_and(|row| row.change_type != ChangeType::Equal)
+        {
+            self.focused_hunk = self
+                .hunks_ref()
+                .partition_point(|&start| start <= cursor)
+                .checked_sub(1);
+        }
     }
 
     pub fn move_hunk(&mut self, forward: bool) {
@@ -1000,7 +1031,7 @@ impl AppState {
             .filter(move |a| a.filename == filename && a.comparison == self.comparison)
     }
 
-    /// Only the focused hunk is reviewed. Reading and copying text never retarget it.
+    /// Only the focused hunk is reviewed, even when the cursor is on a context line.
     pub fn annotation_target(&mut self) -> Option<AnnotationTarget> {
         let index = self.focused_hunk?;
         if self.file_diffs.get(self.current_file)?.is_binary {
@@ -1359,20 +1390,21 @@ mod tests {
         assert_eq!(state.viewport.cursor, 1);
         state.move_cursor(1);
         assert_eq!(state.viewport.cursor, 2);
-        state.move_cursor(2);
-        assert_eq!(state.viewport.cursor, 4);
-        assert_eq!(state.focused_hunk, Some(0));
+        state.move_cursor(1);
+        assert_eq!((state.viewport.cursor, state.focused_hunk), (3, Some(0)));
         assert!(matches!(
             state.annotation_target(),
             Some(AnnotationTarget {
                 panel: DiffPanelFocus::Old,
                 start_line: 2,
                 end_line: 3,
-                cursor: CursorLine::New(3),
+                cursor: CursorLine::New(2),
             })
         ));
-        state.move_cursor(1);
-        state.move_hunk(true);
+        // Land on the unpaired deletion inside the second hunk, not its start.
+        state.move_cursor(2);
+        assert_eq!((state.viewport.cursor, state.focused_hunk), (5, Some(1)));
+        state.move_cursor(-1);
         assert_eq!(state.viewport.cursor, 4);
         assert!(matches!(
             state.annotation_target(),
@@ -1412,6 +1444,28 @@ mod tests {
         ));
         state.move_hunk(false);
         assert_eq!((state.viewport.cursor, state.focused_hunk), (1, Some(0)));
+    }
+
+    #[test]
+    fn scrolling_and_placing_the_cursor_focus_only_the_landing_hunk() {
+        let file = FileDiff {
+            old_content: "one\nsame\ntwo\nthree\ntail\n".into(),
+            new_content: "first\nsame\nsecond\nthird\ntail\n".into(),
+            status: FileStatus::Modified,
+            ..make_file_diff("review.txt")
+        };
+        let mut state = AppState::new(working_tree(vec![file]), None);
+        state.scroll_by(3);
+        assert_eq!((state.viewport.top, state.viewport.cursor), (3, 3));
+        assert_eq!(state.focused_hunk, Some(1));
+        state.place_cursor_at(1);
+        assert_eq!(state.focused_hunk, Some(1));
+        state.place_cursor_at(0);
+        assert_eq!(state.focused_hunk, Some(0));
+        state.move_cursor_to(4);
+        assert_eq!(state.focused_hunk, Some(0));
+        state.move_hunk(true);
+        assert_eq!((state.viewport.cursor, state.focused_hunk), (2, Some(1)));
     }
 
     #[test]
